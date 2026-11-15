@@ -16,6 +16,7 @@ None of these is decided by the tooling. Each has a default that applies if noth
 | 4 | **Code signing** | sign now (needs certificates, see G), or ship unsigned | **unsigned** (first release; the consumers are the owner's own products) |
 | 5 | Whether the release may be published while a gate of section B is open | name the gate and the reason in the release notes | no |
 | 6 | **SSH release signing key** (RELEASING.md, "The SSH release signature") | create it, add the secret `SIAARA_RELEASE_SIGNING_KEY` and commit `.github/release-signers` before tagging; or release without SSH signatures | without the key the release has no `.sig` files, the notes say so, and on a private repository without attestations `publish-package` refuses to push |
+| 7 | **Signing environment once the repository is private** (RELEASING.md, "The signing environment") | GitHub Free/Pro/Team: required reviewers only on public repositories; GitHub Free: environment secrets only on public repositories. (a) upgrade (Pro keeps the environment secret and the tag rule; only Enterprise keeps the required reviewer on a private repository); (b) on Free, put the key back as a repository secret; (c) release without SSH signatures (then `publish-package` refuses to push from the private repository) | to be decided before step F "Make the repository private" |
 
 ## B. Gates on the commit to be tagged
 
@@ -23,9 +24,12 @@ None of these is decided by the tooling. Each has a default that applies if noth
       workflow's `gate` job enforces both (on `main`; a completed, successful `ci.yml` run on
       exactly that SHA) and stops the release otherwise; a run of CI cancelled by a later push
       does not count.
-- [ ] Signing key (decision A6): `gh secret list -R arunshivab/siaara-dicom` lists
-      `SIAARA_RELEASE_SIGNING_KEY`, and `.github/release-signers` is in this commit (not only the
-      `.example`).
+- [ ] Signing key (decision A6): `gh secret list --env release -R arunshivab/siaara-dicom` lists
+      `SIAARA_RELEASE_SIGNING_KEY` (and the repository-level copy is gone:
+      `gh secret list -R arunshivab/siaara-dicom`), the environment `release` has the required
+      reviewer and the tag rule `v*` (RELEASING.md, "The signing environment"), and
+      `.github/release-signers` is in this commit with the key whose fingerprint the workflows
+      pin.
 - [ ] **CI is green on that commit**: every job of `ci.yml` (all platforms and compilers,
       ASan + UBSan, TSan, fuzz smoke, dependency allow-list and hardening, exported symbols /
       ABI baseline, clang-tidy, the `csharp` job on three operating systems), `codeql.yml`, and
@@ -68,6 +72,9 @@ None of these is decided by the tooling. Each has a default that applies if noth
       universal archive unpacked and tested on an Intel Mac), `nuget`, `draft-release`. All green.
       The platform jobs do not cancel each other (`fail-fast: false`), so the run shows every
       failing platform; `nuget` and `draft-release` do not run unless all of them pass.
+- [ ] `draft-release` waits for approval (environment `release`): on the run's page, "Review
+      deployments", tick `release`, "Approve and deploy" - only after every other job is green.
+      Its first step prints no warning about the environment's rules.
 - [ ] A failure that is not the code (a runner problem): "Re-run failed jobs" on the same run.
       The draft of the earlier attempt is refreshed (files replaced, notes rewritten), not
       duplicated. A failure of the code: fix on `main`, delete the tag and the draft, start again
@@ -116,8 +123,9 @@ None of these is decided by the tooling. Each has a default that applies if noth
 ## F. After publishing
 
 - [ ] **Release (vX.Y.Z):** the `publish-package` workflow ran (it starts when the release is
-      published) and is green. Its log shows the provenance check passed (attestation and/or SSH
-      signature) before the push;
+      published) and is green. Its log shows the tag is on main, the pinned release signer, and
+      the provenance check passed (attestation and/or SSH signature; on a private repository the
+      SSH signature is required) before the push;
       **release candidate (vX.Y.Z-rc.N):** publishing the pre-release does not push it (RL-13);
       when the rc should be on the feed, run by hand
       `gh workflow run publish-package.yml -R arunshivab/siaara-dicom -f tag=v0.1.0-rc.1`
@@ -133,7 +141,7 @@ None of these is decided by the tooling. Each has a default that applies if noth
       `SHA256SUMS`, the `.sigstore.json` bundles, the `.sig` files and the `release-signers`
       line outside GitHub (the owner's archive): with them the release can be verified after the
       repository is private.
-- [ ] **Make the repository private** (decision A2), after saving: the attestation
+- [ ] **Make the repository private** (decision A2) only after decision A7, after saving: the attestation
       verification output for each asset (outsiders can then verify only with the attached bundles), the
       workflow run logs, and the CodeQL / fuzzing results. Check afterwards that Actions still
       run (minutes are billed on private repositories; the ARM64 runners in particular), that

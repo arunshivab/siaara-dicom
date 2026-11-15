@@ -59,10 +59,14 @@ The first job, `gate`, runs before any build (every other job needs it):
 1. **The tagged commit is on `main`**: it fetches `main` and checks
    `git merge-base --is-ancestor <tagged commit> origin/main`. A tag on a branch, or on a commit
    that was never merged, stops the release with an error.
-2. **`ci.yml` passed on that exact commit**:
-   `gh run list --workflow ci.yml --commit <tagged commit>` must show at least one run that is
-   completed with conclusion `success`. A run still in progress, cancelled (a later push to
+2. **`ci.yml` passed on that exact commit, as a push to `main`**:
+   `gh run list --workflow ci.yml --commit <tagged commit> --event push --branch main` must show
+   at least one run that is completed with conclusion `success` (R-243: a pull-request or manual
+   run on the same commit does not count). A run still in progress, cancelled (a later push to
    `main` cancels the running CI of the earlier commit) or failed does not count.
+
+Runs of the workflow for the same tag never overlap (`concurrency: release-<tag>`,
+`cancel-in-progress: false`, R-241): a second run waits for the first to finish.
 
 When the gate fails: wait for CI on that commit to finish (or re-run it from the Actions page),
 then re-run the release workflow (Actions, the failed `release` run, "Re-run all jobs"). Tag only
@@ -207,15 +211,17 @@ Local pack with only this machine's native library (what CI's `csharp` job does)
     python3 tools/release/check_nupkg.py bindings/csharp/artifacts/packages/Siaara.<version>.nupkg \
             --version <version> --consumer-test /tmp/nupkg-consumer
 
-After the package checks, the `nuget` job signs the package with the SSH release key
-(`Siaara.<label>.nupkg.sig`, see "The SSH release signature"), attests its provenance and copies
-the Sigstore bundle to `Siaara.<label>.nupkg.sigstore.json`.
+After the package checks, the `nuget` job attests the package's provenance and copies the
+Sigstore bundle to `Siaara.<label>.nupkg.sigstore.json`. The package is SSH-signed in
+`draft-release` (the one job that holds the key, see "The signing environment").
 
 ## The draft release
 
-The `draft-release` job (needs `build`, `nuget` and `macos-intel-test`) merges the checksum files
-into `SHA256SUMS` (archives, SBOMs and the NuGet package), verifies them, signs every archive and
-`SHA256SUMS` with the SSH release key (`<file>.sig`), and takes the release notes from the
+The `draft-release` job (needs `build`, `nuget` and `macos-intel-test`; runs in the environment
+`release`, so with its required reviewer it waits for the owner's approval) merges the checksum
+files into `SHA256SUMS` (archives, SBOMs and the NuGet package), verifies them, checks
+`.github/release-signers` against the pinned key fingerprint, signs every archive, the package and
+`SHA256SUMS` with the SSH release key in one loop (`<file>.sig`), and takes the release notes from the
 topmost section of `CHANGELOG.md`. Near the top, the notes get a "Provenance and signatures"
 paragraph; it names every file that has **no** attestation bundle or **no** SSH signature
 (RL-06), and the job prints the same as warnings.
@@ -238,10 +244,13 @@ Files attached to a release (X.Y.Z, or X.Y.Z-rc.N):
 
 - none: it creates the draft (`gh release create --draft --verify-tag`, `--prerelease` for an
   `-rc.N` tag, title "SIAARA DICOM Toolkit X.Y.Z", the notes above, every file attached);
-- a **draft** (an earlier run of the same tag): it re-uploads every file, replacing those of the
-  same name (`gh release upload --clobber dist/*`), and replaces the notes
-  (`gh release edit --notes-file`). Files of the earlier run that this run did not produce (for
-  example a `.sig` when the key has since been removed) stay on the draft: delete them by hand;
+- a **draft** (an earlier run of the same tag): it first deletes the draft's files that this run
+  did not produce (for example a `.sig` when the key has since been removed), re-uploads every
+  file, replacing those of the same name (`gh release upload --clobber dist/*`), then checks
+  **again** that the release is still a draft - if someone published it meanwhile, the job fails
+  loudly ("PUBLISHED while this run refreshed its files": check every file against `SHA256SUMS`
+  and the signatures by hand) - and only then replaces the notes (`gh release edit --notes-file`)
+  (R-241);
 - a **published** release: it fails with an error and changes nothing. A published release is
   never replaced; release a new version (or the next `-rc.N`).
 
@@ -270,24 +279,32 @@ rehearsal; never reuse a number. `tools/release/version.py --check-tag` accepts 
 (not for a pre-release: see "Release candidates"). It:
 
 1. checks that the tag is exactly `vX.Y.Z` or `vX.Y.Z-rc.N`, **before** anything is checked out,
-   then checks out that tag (`refs/tags/<tag>`, depth 1), so the checks below are the tagged
-   commit's;
-2. downloads `Siaara.<version>.nupkg` and `SHA256SUMS` (required), and
+   then checks out that tag (`refs/tags/<tag>`, with history), so the checks below are the
+   tagged commit's;
+2. checks that the tagged commit is **on `main`** (`git merge-base --is-ancestor`, as the gate of
+   the release workflow; R-239), and takes the trust root for the SSH signature from
+   **`origin/main`**, not from the tag: `git show origin/main:.github/release-signers`. That
+   file must hold exactly one line, for `release@siaara` and the namespace `siaara-release`, whose
+   key has the fingerprint pinned in the workflow (`RELEASE_SIGNER_FINGERPRINT`,
+   `SHA256:HzPifyVAJG0OGEi+Uw1ceVb7C44jrOoIWMIHlzc8Z5M`; checked by
+   `tools/release/check_signers.sh`). Anything else stops the job;
+3. downloads `Siaara.<version>.nupkg` and `SHA256SUMS` (required), and
    `Siaara.<version>.nupkg.sigstore.json` and `Siaara.<version>.nupkg.sig` (each optional);
-3. checks the package against `SHA256SUMS` and with `check_nupkg.py --require-all-rids`
-   (allow-list included);
-4. **verifies its provenance** - at least one must succeed, otherwise nothing is pushed:
+4. checks the package against `SHA256SUMS` and with `check_nupkg.py --require-all-rids`
+   (allow-list included, regular files only);
+5. **verifies its provenance**:
    - the attestation, from the attached bundle when there is one, or else (public repository
      only) from GitHub's attestation store: `gh attestation verify` with `--repo`,
      `--signer-workflow <owner>/<repo>/.github/workflows/release.yml`,
      `--source-ref refs/tags/<tag>` and `--deny-self-hosted-runners`. A bundle that is attached
      but does not verify fails the job;
-   - the SSH release signature, when `.sig` is attached and `.github/release-signers` is in the
-     tagged commit. A signature that does not verify fails the job.
+   - the SSH release signature, when `.sig` is attached, against the pinned signers line of
+     `origin/main`. A signature that does not verify fails the job.
 
-   So on a **private** repository without an attestation bundle, the package can be pushed only
-   when it carries an SSH signature that verifies.
-5. pushes it unchanged to `https://nuget.pkg.github.com/<owner>/index.json`. When the version is
+   On a **public** repository at least one of the two must verify. On a **private** repository
+   a valid SSH signature is **required** (R-239): the attestation step may have been skipped
+   there, so an attestation alone is never enough. Otherwise nothing is pushed.
+6. pushes it unchanged to `https://nuget.pkg.github.com/<owner>/index.json`. When the version is
    already on the feed (HTTP 409), the job fails with the error "already on the feed, a version
    can't be replaced; delete it by hand first" (RL-11; below).
 
@@ -355,7 +372,8 @@ notes say so. The SSH signature does not depend on GitHub at all.
 ## The SSH release signature (RL-05, R-209)
 
 A detached signature made with `ssh-keygen -Y sign` (namespace `siaara-release`) by a key that
-only the owner holds; the workflows read it from the secret `SIAARA_RELEASE_SIGNING_KEY`. The
+only the owner holds; the `draft-release` job reads it from the secret
+`SIAARA_RELEASE_SIGNING_KEY` of the environment `release` (see "The signing environment"). The
 matching public key is committed as `.github/release-signers`, one line in the OpenSSH
 "allowed signers" format (the template is `.github/release-signers.example`):
 
@@ -366,8 +384,13 @@ matching public key is committed as `.github/release-signers`, one line in the O
 - Secret, but no `.github/release-signers` in the tagged commit: the files are signed, the
   workflow's own check of the signatures is skipped with a warning, and `publish-package` cannot
   use the signature.
-- Both: every signature is verified in the job that made it; a mismatch (wrong key in the
-  secret) fails the job.
+- Both: the signers line is checked against the pinned fingerprint
+  (`SHA256:HzPifyVAJG0OGEi+Uw1ceVb7C44jrOoIWMIHlzc8Z5M`, in `release.yml` and
+  `publish-package.yml`), and every signature is verified in the job that made it; a mismatch
+  (wrong key in the secret, or a different key in the file) fails the job.
+
+The fingerprint is pinned in the two workflows so that a change of `.github/release-signers`
+alone cannot swap the key: a new key needs the file **and** both pins changed, on `main`.
 
 This is a publisher signature of the files, not code signing (see below): Windows and macOS do
 not look at it.
@@ -384,10 +407,11 @@ and in the owner's own backup. Steps (PowerShell, the GitHub CLI signed in):
 
    This writes `C:\Users\aruns\.ssh\siaara-release` (private) and
    `C:\Users\aruns\.ssh\siaara-release.pub` (public).
-2. Put the private key into the repository secret, and check that it is listed:
+2. Put the private key into the secret of the environment `release` (create the environment
+   first, "The signing environment" below), and check that it is listed:
 
-       Get-Content -Raw C:\Users\aruns\.ssh\siaara-release | gh secret set SIAARA_RELEASE_SIGNING_KEY -R arunshivab/siaara-dicom
-       gh secret list -R arunshivab/siaara-dicom
+       Get-Content -Raw C:\Users\aruns\.ssh\siaara-release | gh secret set SIAARA_RELEASE_SIGNING_KEY --env release -R arunshivab/siaara-dicom
+       gh secret list --env release -R arunshivab/siaara-dicom
 
 3. Commit the public line as `.github/release-signers` on `main` (a small sparse clone, so the
    51 MB of `data/` is not downloaded):
@@ -417,10 +441,68 @@ and in the owner's own backup. Steps (PowerShell, the GitHub CLI signed in):
    goes private, that copy is what outsiders verify against.
 
 The commit of step 3 must be **in the tagged commit** (tag after it, once CI is green on it): the
-release and `publish-package` workflows read `.github/release-signers` from the tag.
+release workflow reads `.github/release-signers` from the tag, `publish-package` from `main`.
 
-If the key is lost or leaks: make a new pair (steps 1-3, replacing the line), and say in the
-next release notes from which version on the new key signs.
+If the key is lost or leaks: make a new pair (steps 1-3, replacing the line), change
+`RELEASE_SIGNER_FINGERPRINT` in `.github/workflows/release.yml` and
+`.github/workflows/publish-package.yml` to the new key's fingerprint
+(`ssh-keygen -lf C:\Users\aruns\.ssh\siaara-release.pub`, the `SHA256:...` field), and say in
+the next release notes from which version on the new key signs.
+
+### The signing environment (R-240)
+
+The key is a secret of the GitHub Environment `release`, and only the `draft-release` job uses
+that environment (`environment: release`). With the environment's protection rules:
+
+- **required reviewer: the owner** - the job does not start (so nothing is signed, and no draft
+  is created or refreshed) until the owner approves that run on its Actions page ("Review
+  deployments", tick `release`, "Approve and deploy");
+- **deployment tags `v*` only** - no run from a branch, or from any other ref, can use the key.
+
+So **a `.sig` of a release proves that the release workflow made it, from a `v*` tag, in a run
+that the owner approved.** It proves nothing more: not that the owner read the code, and not
+that the attestation exists.
+
+The job's first step reads the environment's rules and warns (it never fails) when there is no
+required reviewer, when "Prevent self-review" is on (the owner pushes the tags, so he could not
+approve), or when the environment is not limited to `v*` tags. When the environment does not
+exist yet, GitHub creates it on the first run that references it, **without** any protection rule
+or secret (GitHub's documentation, "Managing environments for deployment", read 16 Nov 2026):
+the workflow still works - the job then uses the repository-level secret if there is one, or
+warns that there is no key - but the protection rules must be added by hand.
+
+**Setting it up (owner, once).** In the browser:
+
+1. Open https://github.com/arunshivab/siaara-dicom/settings/environments. If `release` is listed
+   (made by a run), click it; otherwise click **New environment**, type `release`, click
+   **Configure environment**.
+2. Under **Deployment protection rules**: tick **Required reviewers**, type `arunshivab` and pick
+   it. Leave **Prevent self-review** unticked. Click **Save protection rules**.
+3. Under **Deployment branches and tags**: choose **Selected branches and tags**, click **Add
+   deployment branch or tag rule**, set **Ref type** to **Tag**, type the pattern `v*`, click
+   **Add rule**.
+
+Then, in PowerShell (the GitHub CLI signed in), move the secret into the environment and remove
+the repository-level copy:
+
+    Get-Content -Raw C:\Users\aruns\.ssh\siaara-release | gh secret set SIAARA_RELEASE_SIGNING_KEY --env release -R arunshivab/siaara-dicom
+    gh secret list --env release -R arunshivab/siaara-dicom
+    gh secret delete SIAARA_RELEASE_SIGNING_KEY -R arunshivab/siaara-dicom
+    gh secret list -R arunshivab/siaara-dicom
+
+The first list must show `SIAARA_RELEASE_SIGNING_KEY`; the last must no longer show it.
+
+**Plans and a private repository.** GitHub's documentation (16 Nov 2026, "Deployments and
+environments") says: on GitHub Free, Pro and Team, **required reviewers are only available for
+public repositories**; on GitHub Free, **environment secrets are only available in public
+repositories** (a private repository needs Pro, Team or Enterprise); deployment branch and tag
+rules work on private repositories with Pro or Team. So once the repository is private, without
+GitHub Enterprise the required reviewer no longer applies (a `.sig` then proves only the tag rule
+and the workflow), and on GitHub Free the environment secret is not available either: there the
+key would have to go back to a repository secret (`gh secret set SIAARA_RELEASE_SIGNING_KEY -R
+arunshivab/siaara-dicom`), or the release has no SSH signature - and `publish-package` refuses
+to push from a private repository without one. Decide this before making the repository private
+(RELEASE_CHECKLIST.md, decision A7).
 
 ## Code signing
 
