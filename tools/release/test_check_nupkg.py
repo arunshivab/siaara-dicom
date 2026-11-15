@@ -40,11 +40,17 @@ class CheckContent(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
-    def run_check(self, entries, require_all=True, extra=()):
+    def run_check(self, entries, require_all=True, extra=(), modes=None):
         path = os.path.join(self.tmp.name, "Siaara.%s.nupkg" % VERSION)
         with zipfile.ZipFile(path, "w") as z:
             for n, data in entries.items():
-                z.writestr(n, data)
+                if modes and n in modes:
+                    info = zipfile.ZipInfo(n)
+                    info.create_system = 3
+                    info.external_attr = modes[n] << 16
+                    z.writestr(info, data)
+                else:
+                    z.writestr(n, data)
             for n, data in extra:  # duplicate names
                 z.writestr(n, data)
         with contextlib.redirect_stdout(io.StringIO()):
@@ -105,6 +111,23 @@ class CheckContent(unittest.TestCase):
         del e["package/services/metadata/core-properties/0123456789abcdef0123456789abcdef.psmdcp"]
         e["package/services/metadata/core-properties/nuget.psmdcp"] = b"<x/>"
         self.assertEqual(self.run_check(e), [])
+
+    def test_symlink_and_special_entries_fail(self):
+        import stat
+        for kind, mode in (("symlink", stat.S_IFLNK | 0o777), ("fifo", stat.S_IFIFO | 0o644),
+                           ("char device", stat.S_IFCHR | 0o644), ("folder bit on a file name", stat.S_IFDIR | 0o755)):
+            with self.subTest(kind=kind):
+                e = good_entries()
+                problems = self.run_check(e, modes={"runtimes/linux-x64/native/libsiaara.so": mode})
+                self.assertProblem(problems, "not a regular file (symbolic link or special file): "
+                                   "runtimes/linux-x64/native/libsiaara.so")
+
+    def test_unix_regular_file_and_folder_modes_pass(self):
+        import stat
+        e = good_entries()
+        e["lib/"] = b""
+        modes = {"runtimes/linux-x64/native/libsiaara.so": stat.S_IFREG | 0o755, "lib/": stat.S_IFDIR | 0o755}
+        self.assertEqual(self.run_check(e, modes=modes), [])
 
     def test_two_psmdcp_fail(self):
         e = good_entries()

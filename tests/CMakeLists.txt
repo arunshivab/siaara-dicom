@@ -92,6 +92,9 @@ if(Python3_FOUND)
   # R-218: the NuGet package content allow-list of tools/release/check_nupkg.py.
   add_test(NAME release_check_nupkg
            COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tools/release/test_check_nupkg.py)
+  # R-242: tools/ci/check_binaries.py symbols, per slice of a universal macOS library (mocked tools).
+  add_test(NAME ci_check_binaries
+           COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tools/ci/test_check_binaries.py)
 endif()
 if(Python3_FOUND AND EXISTS "${SIAARA_NEMA_PART15}" AND EXISTS "${SIAARA_NEMA_PART16}")
   add_test(NAME deid_table_matches_generator
