@@ -51,6 +51,7 @@ def run_one(args, target):
         cmd += ["-fork=1", "-ignore_crashes=1", "-ignore_timeouts=1", "-ignore_ooms=1"]
     cmd += [corpus] + seeds
     log = os.path.join(work, "fuzz.log")
+    corpus_before = len(os.listdir(corpus))
     t0 = time.time()
     env = dict(os.environ)
     env.setdefault("ASAN_OPTIONS", "detect_leaks=1")
@@ -63,10 +64,18 @@ def run_one(args, target):
     stats = dict(re.findall(r"stat::(\w+):\s*(\d+)", text))
     cov = re.findall(r"cov: (\d+) ft: (\d+)", text)
     found = sorted(x for x in os.listdir(artifacts) if not x.startswith("."))
+    corpus_after = len(os.listdir(corpus))
+    # Fork mode (--keep-going): the parent prints no stat:: lines, only progress lines
+    # "#<runs>: cov: ... corp: ..." with the total of its jobs; new inputs are the corpus growth.
+    execs = int(stats.get("number_of_executed_units", 0))
+    if "number_of_executed_units" not in stats:
+        fork_runs = re.findall(r"^#(\d+): cov: ", text, re.M)
+        execs = int(fork_runs[-1]) if fork_runs else 0
+    new = int(stats["new_units_added"]) if "new_units_added" in stats else max(0, corpus_after - corpus_before)
     return {
-        "target": target, "rc": rc, "seconds": elapsed, "execs": int(stats.get("number_of_executed_units", 0)),
-        "new": int(stats.get("new_units_added", 0)), "cov": cov[-1][0] if cov else "?",
-        "corpus": len(os.listdir(corpus)), "artifacts": found, "log": log,
+        "target": target, "rc": rc, "seconds": elapsed, "execs": execs,
+        "new": new, "cov": cov[-1][0] if cov else "?",
+        "corpus": corpus_after, "artifacts": found, "log": log,
     }
 
 
