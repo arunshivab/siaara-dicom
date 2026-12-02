@@ -8,11 +8,11 @@ name: release
 # ONE NuGet package (Siaara.<version>.nupkg, runtimes/<rid>/native) and test it offline; and create
 # a DRAFT GitHub release with everything attached (a re-run refreshes that draft; a published
 # release is never touched). The macOS universal archive is also tested natively on an Intel Mac
-# (macos-intel-test). Provenance that survives the repository going private: the Sigstore bundle
-# of every attestation and an SSH signature (secret SIAARA_RELEASE_SIGNING_KEY) of the archives,
-# SHA256SUMS and the NuGet package are attached to the release. The signing key is a secret of the
-# GitHub Environment "release" (R-240): only draft-release uses that environment, so with its
-# required reviewer nothing is signed or released without the owner's approval of the run. See
+# (macos-intel-test). The Sigstore bundle of every attestation is attached to the release.
+# Nothing is SSH-signed here (Arun, 18 Nov and 3 Dec): the release key never leaves the owner's
+# own computer, where it is protected by a passphrase. Before publishing, the owner signs
+# Siaara.<label>.nupkg and SHA256SUMS (which lists every archive) on his machine with
+# tools/release/sign-release.ps1, which also attaches the two .sig files to the draft. See
 # docs/RELEASING.md and docs/RELEASE_CHECKLIST.md.
 #
 # A release candidate tag (vX.Y.Z-rc.N, X.Y.Z being the version of CMakeLists.txt) runs the same
@@ -380,14 +380,8 @@ jobs:
     needs: [build, nuget, macos-intel-test]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    # R-240: the signing key is a secret of this environment. With the environment's required
-    # reviewer, the job waits for the owner's approval before it signs or touches a release. A
-    # missing environment is created by GitHub on the first run, without protection rules (the
-    # first step warns); its rules are added by hand (docs/RELEASING.md).
-    environment: release
     permissions:
       contents: write      # create or refresh the draft release
-      actions: read        # read the protection rules of the environment (warning only)
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
@@ -404,90 +398,29 @@ jobs:
           sha256sum -c SHA256SUMS
           rm -f *.sha256
           ls -l
-      - name: The environment "release" is protected (warning only)
-        # R-240. Never fails the job: a missing rule is reported, and the release goes on.
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if ! envjson=$(gh api "repos/$GITHUB_REPOSITORY/environments/release" 2>&1); then
-            echo "::warning::could not read the environment 'release' ($envjson): its protection rules are not known"
-            exit 0
-          fi
-          reviewers=$(printf '%s' "$envjson" | jq '[.protection_rules[]? | select(.type == "required_reviewers")] | length')
-          selfreview=$(printf '%s' "$envjson" | jq '[.protection_rules[]? | select(.type == "required_reviewers" and .prevent_self_review == true)] | length')
-          custom=$(printf '%s' "$envjson" | jq -r '.deployment_branch_policy.custom_branch_policies // false')
-          if [ "$reviewers" = "0" ]; then
-            echo "::warning::the environment 'release' has no required reviewer: this run was not approved by anyone, and its SSH signatures prove only that the release workflow made them (docs/RELEASING.md, 'The signing environment')"
-          fi
-          if [ "$selfreview" != "0" ]; then
-            echo "::warning::the environment 'release' prevents self-review: the owner, who pushes the tags, cannot approve the run"
-          fi
-          tagrule=0
-          if [ "$custom" = "true" ]; then
-            tagrule=$(gh api "repos/$GITHUB_REPOSITORY/environments/release/deployment-branch-policies" \
-                        --jq '[.branch_policies[]? | select(.type == "tag" and .name == "v*")] | length' 2>/dev/null || echo 0)
-          fi
-          if [ "$tagrule" = "0" ]; then
-            echo "::warning::the environment 'release' is not limited to the tags v*"
-          fi
-          if [ "$reviewers" != "0" ] && [ "$tagrule" != "0" ]; then
-            echo "environment 'release': required reviewer and the tag rule v* are set"
-          fi
-      - name: SSH release signatures of the archives, the package and SHA256SUMS (secret SIAARA_RELEASE_SIGNING_KEY)
-        # One loop, in the one job that holds the key (environment "release"). Without the secret:
-        # a warning, no signatures. The signers line is checked against the pinned key first.
-        env:
-          RELEASE_SIGNING_KEY: ${{ secrets.SIAARA_RELEASE_SIGNING_KEY }}
-          RELEASE_SIGNER_FINGERPRINT: "SHA256:HzPifyVAJG0OGEi+Uw1ceVb7C44jrOoIWMIHlzc8Z5M"   # also in publish-package.yml
-        run: |
-          if [ -z "$RELEASE_SIGNING_KEY" ]; then echo "::warning::SIAARA_RELEASE_SIGNING_KEY is not set: no SSH signature"; exit 0; fi
-          verify=1
-          if [ ! -f .github/release-signers ]; then
-            echo "::warning::.github/release-signers is not in the repository: the signatures are made but not verified"
-            verify=0
-          else
-            bash tools/release/check_signers.sh .github/release-signers "$RELEASE_SIGNER_FINGERPRINT"
-          fi
-          umask 077; key="$RUNNER_TEMP/release_key"; printf '%s\n' "$RELEASE_SIGNING_KEY" | tr -d '\r' > "$key"
-          trap 'rm -f "$key"' EXIT
-          shopt -s nullglob
-          for f in dist/siaara-*.tar.gz dist/siaara-*.zip dist/Siaara.*.nupkg dist/SHA256SUMS; do
-            rm -f "$f.sig"   # ssh-keygen would ask before overwriting one
-            ssh-keygen -Y sign -f "$key" -n siaara-release "$f"
-            if [ "$verify" = 1 ]; then
-              ssh-keygen -Y verify -f .github/release-signers -I release@siaara -n siaara-release -s "$f.sig" < "$f"
-            fi
-          done
-      - name: Release notes from CHANGELOG.md, with the provenance and signature status
+      - name: Release notes from CHANGELOG.md, with the provenance status
         # RL-06: when an attestation could not be made (private repository without GitHub Enterprise
-        # Cloud) or a file is not SSH-signed, the notes say so near the top.
+        # Cloud), the notes say so near the top. The SSH signatures are the owner's, added after this
+        # run (tools/release/sign-release.ps1); the notes say so.
         run: |
           python3 tools/release/version.py --release-notes "${GITHUB_REF_NAME#v}" --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" > notes-base.md
           label="${GITHUB_REF_NAME#v}"
           shopt -s nullglob
-          no_bundle=() no_sig=()
+          no_bundle=()
           for a in dist/siaara-*.tar.gz dist/siaara-*.zip; do
             base=$(basename "$a"); base=${base%.tar.gz}; base=${base%.zip}
             [ -f "dist/$base.sigstore.json" ] || no_bundle+=("$(basename "$a")")
-            [ -f "$a.sig" ] || no_sig+=("$(basename "$a")")
           done
           [ -f "dist/Siaara.$label.nupkg.sigstore.json" ] || no_bundle+=("Siaara.$label.nupkg")
-          [ -f "dist/Siaara.$label.nupkg.sig" ] || no_sig+=("Siaara.$label.nupkg")
-          [ -f dist/SHA256SUMS.sig ] || no_sig+=("SHA256SUMS")
           {
-            echo "**Provenance and signatures.** Attached, except where listed below: a Sigstore attestation bundle (\`*.sigstore.json\`) for each archive (it also covers its SBOM) and for the NuGet package, and an SSH signature (\`*.sig\`, namespace \`siaara-release\`, signer \`release@siaara\`) of each archive, \`SHA256SUMS\` and the package; how to check them: docs/RELEASING.md, \"Verifying a release\"."
+            echo "**Provenance and signatures.** Attached, except where listed below: a Sigstore attestation bundle (\`*.sigstore.json\`) for each archive (it also covers its SBOM) and for the NuGet package. **SSH signatures** (\`Siaara.$label.nupkg.sig\`, \`SHA256SUMS.sig\`; namespace \`siaara-release\`, signer \`release@siaara\`) are added by the release owner on his own machine before the release is published; the archives are covered through the signed \`SHA256SUMS\`. How to check them: docs/RELEASING.md, \"Verifying a release\"."
             if [ ${#no_bundle[@]} -gt 0 ]; then
               echo
               echo "**No build provenance attestation was made for:** ${no_bundle[*]} (the attestation step failed or is not available: private repository without GitHub Enterprise Cloud)."
             fi
-            if [ ${#no_sig[@]} -gt 0 ]; then
-              echo
-              echo "**Not SSH-signed:** ${no_sig[*]} (the secret SIAARA_RELEASE_SIGNING_KEY was not set)."
-            fi
             echo
           } > notes-provenance.md
           if [ ${#no_bundle[@]} -gt 0 ]; then echo "::warning::no attestation for: ${no_bundle[*]}"; fi
-          if [ ${#no_sig[@]} -gt 0 ]; then echo "::warning::no SSH signature for: ${no_sig[*]}"; fi
           # The first paragraph of the notes (the "Draft release of ..." line) stays first.
           awk 'NR==FNR { prov = prov $0 "\n"; next } { print } FNR==2 && !done { printf "%s", prov; done=1 }' \
             notes-provenance.md notes-base.md > release-notes.md

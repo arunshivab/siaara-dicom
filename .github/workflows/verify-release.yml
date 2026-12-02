@@ -1,0 +1,95 @@
+name: verify-release
+
+# Runs when a release is PUBLISHED (and by hand for an existing release). GitHub cannot stop the
+# Publish button, so this checks afterwards that the owner signed it (Arun, 3 Dec 2026):
+#   - Siaara.<label>.nupkg.sig and SHA256SUMS.sig are attached and verify against
+#     .github/release-signers as it is on origin/main, whose key has the pinned fingerprint;
+#   - every file SHA256SUMS lists (archives, SBOMs, the package) matches it.
+# If anything is missing or wrong, the run fails and a warning line is added at the top of the
+# release notes, so nobody takes the release for a signed one. Nothing else is changed.
+# Manual run:
+#     gh workflow run verify-release.yml -R arunshivab/siaara-dicom -f tag=v0.1.0
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag of an existing, published release (vX.Y.Z or vX.Y.Z-rc.N)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write      # read the release; add the warning line to its notes on failure
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: The tag is a release tag
+        run: |
+          if ! printf '%s' "$RELEASE_TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?' \
+             || [ "$(printf '%s' "$RELEASE_TAG" | wc -l)" != "0" ]; then
+            echo "not a release tag"; exit 1
+          fi
+          echo "LABEL=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          fetch-depth: 1
+      - name: The release signer as main has it (pinned key)
+        env:
+          RELEASE_SIGNER_FINGERPRINT: "SHA256:HzPifyVAJG0OGEi+Uw1ceVb7C44jrOoIWMIHlzc8Z5M"   # also in publish-package.yml
+        run: |
+          git fetch --no-tags --depth 1 origin main
+          git show origin/main:.github/release-signers > "$RUNNER_TEMP/release-signers"
+          bash tools/release/check_signers.sh "$RUNNER_TEMP/release-signers" "$RELEASE_SIGNER_FINGERPRINT"
+      - name: The owner's signatures and the checksums verify
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir dist
+          problems=()
+          if ! gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+                 --pattern 'siaara-*.tar.gz' --pattern 'siaara-*.zip' --pattern 'siaara-*.spdx.json' \
+                 --pattern "Siaara.$LABEL.nupkg" --pattern SHA256SUMS; then
+            problems+=("the release's files could not be downloaded")
+          fi
+          for f in SHA256SUMS.sig "Siaara.$LABEL.nupkg.sig"; do
+            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern "$f" 2>/dev/null || true
+          done
+          for f in SHA256SUMS "Siaara.$LABEL.nupkg"; do
+            if [ ! -f "dist/$f.sig" ]; then
+              problems+=("$f.sig is missing")
+            elif [ ! -f "dist/$f" ] || ! ssh-keygen -Y verify -f "$RUNNER_TEMP/release-signers" -I release@siaara -n siaara-release \
+                   -s "dist/$f.sig" < "dist/$f"; then
+              problems+=("$f.sig does not verify")
+            fi
+          done
+          if [ ! -f dist/SHA256SUMS ] || ! (cd dist && sha256sum -c SHA256SUMS); then
+            problems+=("a file does not match SHA256SUMS")
+          fi
+          if [ ${#problems[@]} -gt 0 ]; then
+            printf '%s\n' "${problems[@]}" > problems.txt
+            for p in "${problems[@]}"; do echo "::error::$RELEASE_TAG: $p"; done
+            exit 1
+          fi
+          echo "$RELEASE_TAG: both signatures verify and every file matches SHA256SUMS"
+      - name: On failure, a warning line at the top of the release notes
+        if: failure() && steps.check.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > notes.md
+          {
+            echo "> **Warning: this release is not verified as signed by its owner** ($(paste -sd ';' problems.txt | sed 's/;/; /g')). Do not use it until this line is gone; see docs/RELEASING.md, \"Verifying a release\"."
+            echo
+            cat notes.md
+          } > notes-new.md
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes-new.md
