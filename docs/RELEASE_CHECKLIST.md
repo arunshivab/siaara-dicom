@@ -15,7 +15,7 @@ None of these is decided by the tooling. Each has a default that applies if noth
 | 3 | **Vendor conformance-statement data** under `data/private-tags/` (about 51 MB: rows extracted from 2,914 vendor PDF documents, with document names and page numbers). Two separate questions: (i) does it stay in the repository while that is public; (ii) does it go into the release packages. The dictionary *compiled from it* (names, VRs, VMs per private creator) is in the library in any case | (i) keep / remove from the public history; (ii) `package.py --include-private-tag-sources` to ship it, default not shipped | (i) stays in the repository; (ii) **not** in any package |
 | 4 | **Code signing** | sign now (needs certificates, see G), or ship unsigned | **unsigned** (first release; the consumers are the owner's own products) |
 | 5 | Whether the release may be published while a gate of section B is open | name the gate and the reason in the release notes | no |
-| 6 | **SSH release signing key** (RELEASING.md, "The SSH release signature") | create it, add the secret `SIAARA_RELEASE_SIGNING_KEY` and commit `.github/release-signers` before tagging; or release without SSH signatures | without the key the release has no `.sig` files, the notes say so, and on a private repository without attestations `publish-package` refuses to push |
+| 6 | **SSH release signing** (RELEASING.md, "The SSH release signature") | **decided (Arun, 18 Nov and 3 Dec 2026):** the key stays on the owner's computer with its passphrase; no GitHub secret, no signing environment. The owner signs the package and `SHA256SUMS` with `tools/release/sign-release.ps1` before publishing | `publish-package` refuses to push without both valid signatures; `verify-release` flags a release published without them |
 
 ## B. Gates on the commit to be tagged
 
@@ -23,9 +23,9 @@ None of these is decided by the tooling. Each has a default that applies if noth
       workflow's `gate` job enforces both (on `main`; a completed, successful `ci.yml` run on
       exactly that SHA) and stops the release otherwise; a run of CI cancelled by a later push
       does not count.
-- [ ] Signing key (decision A6): `gh secret list -R arunshivab/siaara-dicom` lists
-      `SIAARA_RELEASE_SIGNING_KEY`, and `.github/release-signers` is in this commit (not only the
-      `.example`).
+- [ ] Signing (decision A6): `.github/release-signers` is in this commit with the key whose
+      fingerprint the workflows pin, and `gh secret list -R arunshivab/siaara-dicom` shows **no**
+      `SIAARA_RELEASE_SIGNING_KEY` (the key never goes to GitHub).
 - [ ] **CI is green on that commit**: every job of `ci.yml` (all platforms and compilers,
       ASan + UBSan, TSan, fuzz smoke, dependency allow-list and hardening, exported symbols /
       ABI baseline, clang-tidy, the `csharp` job on three operating systems), `codeql.yml`, and
@@ -74,18 +74,20 @@ None of these is decided by the tooling. Each has a default that applies if noth
       from B with a new commit (or, for a rehearsal, the next `-rc.N`). Never move a tag that a
       published release used; a re-run against an already **published** release fails and
       changes nothing.
-- [ ] No `::warning::` about a missing attestation or a missing SSH signature, or each one is
-      expected (private repository without Enterprise Cloud; no key yet) and is stated in the
-      notes (the workflow writes it there).
+- [ ] No `::warning::` about a missing attestation, or each one is expected (private repository
+      without Enterprise Cloud) and is stated in the notes (the workflow writes it there).
+- [ ] The owner signs the draft on his own computer:
+      `powershell -ExecutionPolicy Bypass -File tools\release\sign-release.ps1 -Tag vX.Y.Z`
+      (RELEASING.md, "Signing a release"). It ends with "both verified".
 
 ## E. Check the draft release
 
 - [ ] Assets present: 7 archives (`linux-x64`, `linux-x86`, `linux-arm64`, `windows-x64`,
       `windows-x86`, `windows-arm64`, `macos-universal`), 7 `.spdx.json`, `Siaara.X.Y.Z.nupkg`,
       `SHA256SUMS` (15 lines); and, unless the notes say otherwise, 7 archive bundles
-      `siaara-X.Y.Z-<platform>.sigstore.json`, `Siaara.X.Y.Z.nupkg.sigstore.json`, and the SSH
-      signatures: 7 `<archive>.sig`, `Siaara.X.Y.Z.nupkg.sig`, `SHA256SUMS.sig` (RELEASING.md,
-      the table under "The draft release"). Nothing left over from an earlier attempt that this
+      `siaara-X.Y.Z-<platform>.sigstore.json`, `Siaara.X.Y.Z.nupkg.sigstore.json`, and, after the owner
+      signed, `Siaara.X.Y.Z.nupkg.sig` and `SHA256SUMS.sig` (RELEASING.md, the table under "The
+      draft release"). Nothing left over from an earlier attempt that this
       run did not produce.
 - [ ] `sha256sum -c SHA256SUMS` on downloaded copies.
 - [ ] **SSH signatures** verified by hand on downloaded copies against the owner's own copy of
@@ -116,8 +118,10 @@ None of these is decided by the tooling. Each has a default that applies if noth
 ## F. After publishing
 
 - [ ] **Release (vX.Y.Z):** the `publish-package` workflow ran (it starts when the release is
-      published) and is green. Its log shows the provenance check passed (attestation and/or SSH
-      signature) before the push;
+      published) and is green. Its log shows the tag is on main, the pinned release signer, and
+      the owner's two SSH signatures verified (and the attestation, where it can be checked) before
+      the push. `verify-release` ran on publishing and is green (no warning line was added to the
+      notes);
       **release candidate (vX.Y.Z-rc.N):** publishing the pre-release does not push it (RL-13);
       when the rc should be on the feed, run by hand
       `gh workflow run publish-package.yml -R arunshivab/siaara-dicom -f tag=v0.1.0-rc.1`
@@ -133,7 +137,7 @@ None of these is decided by the tooling. Each has a default that applies if noth
       `SHA256SUMS`, the `.sigstore.json` bundles, the `.sig` files and the `release-signers`
       line outside GitHub (the owner's archive): with them the release can be verified after the
       repository is private.
-- [ ] **Make the repository private** (decision A2), after saving: the attestation
+- [ ] **Make the repository private** (decision A2) only after decision A7, after saving: the attestation
       verification output for each asset (outsiders can then verify only with the attached bundles), the
       workflow run logs, and the CodeQL / fuzzing results. Check afterwards that Actions still
       run (minutes are billed on private repositories; the ARM64 runners in particular), that
@@ -154,10 +158,10 @@ packaging, so the signed files are the packaged and attested ones):
 | Windows | `siaara.dll`, every `siaara-*.exe` | Authenticode (`signtool`, SHA-256, RFC 3161 timestamp), an OV or EV code-signing certificate held in an HSM or a cloud signing service (private keys of new certificates are not exportable) | Removes SmartScreen / "unknown publisher" warnings; signing changes the files, so it must come before `package.py`, the SBOM and the checksums |
 | macOS | `libsiaara.dylib`, the tools | `codesign` with a Developer ID Application certificate, hardened runtime; **notarization** of the archive (`notarytool`) | Without it Gatekeeper quarantines downloaded binaries; today's binaries carry only the linker's ad-hoc signature |
 | NuGet | `Siaara.X.Y.Z.nupkg` | `dotnet nuget sign` with a code-signing certificate and timestamp | Consumers can then require signed packages (`signatureValidationMode=require`) |
-| Linux | archives | done without certificates: the SSH release signature of every archive and of `SHA256SUMS` (RELEASING.md) | The attestation covers provenance; the SSH signature is the publisher signature |
+| Linux | archives | done without certificates: the owner's SSH release signature of `SHA256SUMS`, which lists every archive (RELEASING.md) | The attestation covers provenance; the SSH signature is the publisher signature |
 
-Also: store the certificates' secrets as GitHub environment secrets with required reviewers on
-the `release` environment; re-check reproducibility (signatures carry timestamps: the *unsigned*
+Also: decide where the certificates' keys live (the owner's own computer, as for the SSH key, or
+a hardware token); re-check reproducibility (signatures carry timestamps: the *unsigned*
 build stays reproducible, the signed files are not); update `CHANGELOG.md` and the release-notes
 sentence generated by `tools/release/version.py`; the dependency / hardening / symbol checks run
 on the signed files.

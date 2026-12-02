@@ -8,10 +8,12 @@ name: release
 # ONE NuGet package (Siaara.<version>.nupkg, runtimes/<rid>/native) and test it offline; and create
 # a DRAFT GitHub release with everything attached (a re-run refreshes that draft; a published
 # release is never touched). The macOS universal archive is also tested natively on an Intel Mac
-# (macos-intel-test). Provenance that survives the repository going private: the Sigstore bundle
-# of every attestation and an SSH signature (secret SIAARA_RELEASE_SIGNING_KEY) of the archives,
-# SHA256SUMS and the NuGet package are attached to the release. See docs/RELEASING.md and
-# docs/RELEASE_CHECKLIST.md.
+# (macos-intel-test). The Sigstore bundle of every attestation is attached to the release.
+# Nothing is SSH-signed here (Arun, 18 Nov and 3 Dec): the release key never leaves the owner's
+# own computer, where it is protected by a passphrase. Before publishing, the owner signs
+# Siaara.<label>.nupkg and SHA256SUMS (which lists every archive) on his machine with
+# tools/release/sign-release.ps1, which also attaches the two .sig files to the draft. See
+# docs/RELEASING.md and docs/RELEASE_CHECKLIST.md.
 #
 # A release candidate tag (vX.Y.Z-rc.N, X.Y.Z being the version of CMakeLists.txt) runs the same
 # workflow as a rehearsal: the binaries are the X.Y.Z binaries, the archives and the NuGet package
@@ -26,6 +28,12 @@ on:
 
 permissions:
   contents: read
+
+# R-241: two runs for the same tag (a push and a re-run, or two re-runs) never overlap; the second
+# waits instead of cancelling the first, so a draft is never refreshed by two runs at once.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
@@ -57,11 +65,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ok=$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --json conclusion,status \
+          # R-243: only runs of a push to main count (not a pull_request or manual run on the same commit).
+          ok=$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --event push --branch main --json conclusion,status \
                  --jq '[.[] | select(.status == "completed" and .conclusion == "success")] | length')
           if [ "${ok:-0}" -lt 1 ]; then
             echo "::error::no successful, completed run of ci.yml on $GITHUB_SHA: wait for CI to be green on that commit (or re-run it), then re-run this workflow"
-            gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" || true
+            gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --event push --branch main || true
             exit 1
           fi
           echo "ci.yml passed on $GITHUB_SHA ($ok successful run(s))"
@@ -342,21 +351,6 @@ jobs:
           cd dist
           sha256sum "Siaara.$LABEL.nupkg" > "Siaara.$LABEL.nupkg.sha256"
           cat "Siaara.$LABEL.nupkg.sha256"
-      - name: SSH release signature of the package (secret SIAARA_RELEASE_SIGNING_KEY)
-        # RL-05 / R-209: a signature that anyone holding the public line of .github/release-signers
-        # can check, with or without GitHub. Without the secret: a warning, no signature.
-        env:
-          RELEASE_SIGNING_KEY: ${{ secrets.SIAARA_RELEASE_SIGNING_KEY }}
-        run: |
-          if [ -z "$RELEASE_SIGNING_KEY" ]; then echo "::warning::SIAARA_RELEASE_SIGNING_KEY is not set: no SSH signature"; exit 0; fi
-          umask 077; key="$RUNNER_TEMP/release_key"; printf '%s\n' "$RELEASE_SIGNING_KEY" | tr -d '\r' > "$key"
-          rm -f "dist/Siaara.$LABEL.nupkg.sig"
-          ssh-keygen -Y sign -f "$key" -n siaara-release "dist/Siaara.$LABEL.nupkg"; rm -f "$key"
-          if [ ! -f .github/release-signers ]; then
-            echo "::warning::.github/release-signers is not in the repository: the signature was made but not verified"
-            exit 0
-          fi
-          ssh-keygen -Y verify -f .github/release-signers -I release@siaara -n siaara-release -s "dist/Siaara.$LABEL.nupkg.sig" < "dist/Siaara.$LABEL.nupkg"
       - name: Attest build provenance
         id: attest
         continue-on-error: ${{ github.event.repository.private }}
@@ -404,58 +398,29 @@ jobs:
           sha256sum -c SHA256SUMS
           rm -f *.sha256
           ls -l
-      - name: SSH release signatures of the archives and SHA256SUMS (secret SIAARA_RELEASE_SIGNING_KEY)
-        # The package was signed in the nuget job; SHA256SUMS exists only here, so the archives and
-        # SHA256SUMS are signed here. Without the secret: a warning, no signatures.
-        env:
-          RELEASE_SIGNING_KEY: ${{ secrets.SIAARA_RELEASE_SIGNING_KEY }}
-        run: |
-          if [ -z "$RELEASE_SIGNING_KEY" ]; then echo "::warning::SIAARA_RELEASE_SIGNING_KEY is not set: no SSH signature"; exit 0; fi
-          umask 077; key="$RUNNER_TEMP/release_key"; printf '%s\n' "$RELEASE_SIGNING_KEY" | tr -d '\r' > "$key"
-          trap 'rm -f "$key"' EXIT
-          verify=1
-          if [ ! -f .github/release-signers ]; then
-            echo "::warning::.github/release-signers is not in the repository: the signatures are made but not verified"
-            verify=0
-          fi
-          shopt -s nullglob
-          for f in dist/siaara-*.tar.gz dist/siaara-*.zip dist/SHA256SUMS; do
-            rm -f "$f.sig"   # ssh-keygen would ask before overwriting one
-            ssh-keygen -Y sign -f "$key" -n siaara-release "$f"
-            if [ "$verify" = 1 ]; then
-              ssh-keygen -Y verify -f .github/release-signers -I release@siaara -n siaara-release -s "$f.sig" < "$f"
-            fi
-          done
-      - name: Release notes from CHANGELOG.md, with the provenance and signature status
+      - name: Release notes from CHANGELOG.md, with the provenance status
         # RL-06: when an attestation could not be made (private repository without GitHub Enterprise
-        # Cloud) or a file is not SSH-signed, the notes say so near the top.
+        # Cloud), the notes say so near the top. The SSH signatures are the owner's, added after this
+        # run (tools/release/sign-release.ps1); the notes say so.
         run: |
           python3 tools/release/version.py --release-notes "${GITHUB_REF_NAME#v}" --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" > notes-base.md
           label="${GITHUB_REF_NAME#v}"
           shopt -s nullglob
-          no_bundle=() no_sig=()
+          no_bundle=()
           for a in dist/siaara-*.tar.gz dist/siaara-*.zip; do
             base=$(basename "$a"); base=${base%.tar.gz}; base=${base%.zip}
             [ -f "dist/$base.sigstore.json" ] || no_bundle+=("$(basename "$a")")
-            [ -f "$a.sig" ] || no_sig+=("$(basename "$a")")
           done
           [ -f "dist/Siaara.$label.nupkg.sigstore.json" ] || no_bundle+=("Siaara.$label.nupkg")
-          [ -f "dist/Siaara.$label.nupkg.sig" ] || no_sig+=("Siaara.$label.nupkg")
-          [ -f dist/SHA256SUMS.sig ] || no_sig+=("SHA256SUMS")
           {
-            echo "**Provenance and signatures.** Attached, except where listed below: a Sigstore attestation bundle (\`*.sigstore.json\`) for each archive (it also covers its SBOM) and for the NuGet package, and an SSH signature (\`*.sig\`, namespace \`siaara-release\`, signer \`release@siaara\`) of each archive, \`SHA256SUMS\` and the package; how to check them: docs/RELEASING.md, \"Verifying a release\"."
+            echo "**Provenance and signatures.** Attached, except where listed below: a Sigstore attestation bundle (\`*.sigstore.json\`) for each archive (it also covers its SBOM) and for the NuGet package. **SSH signatures** (\`Siaara.$label.nupkg.sig\`, \`SHA256SUMS.sig\`; namespace \`siaara-release\`, signer \`release@siaara\`) are added by the release owner on his own machine before the release is published; the archives are covered through the signed \`SHA256SUMS\`. How to check them: docs/RELEASING.md, \"Verifying a release\"."
             if [ ${#no_bundle[@]} -gt 0 ]; then
               echo
               echo "**No build provenance attestation was made for:** ${no_bundle[*]} (the attestation step failed or is not available: private repository without GitHub Enterprise Cloud)."
             fi
-            if [ ${#no_sig[@]} -gt 0 ]; then
-              echo
-              echo "**Not SSH-signed:** ${no_sig[*]} (the secret SIAARA_RELEASE_SIGNING_KEY was not set)."
-            fi
             echo
           } > notes-provenance.md
           if [ ${#no_bundle[@]} -gt 0 ]; then echo "::warning::no attestation for: ${no_bundle[*]}"; fi
-          if [ ${#no_sig[@]} -gt 0 ]; then echo "::warning::no SSH signature for: ${no_sig[*]}"; fi
           # The first paragraph of the notes (the "Draft release of ..." line) stays first.
           awk 'NR==FNR { prov = prov $0 "\n"; next } { print } FNR==2 && !done { printf "%s", prov; done=1 }' \
             notes-provenance.md notes-base.md > release-notes.md
@@ -473,7 +438,21 @@ jobs:
           set -e
           if [ "$rc" = 0 ] && [ "$state" = "true" ]; then
             echo "A draft release for $GITHUB_REF_NAME exists: refreshing its files and notes"
+            # R-241: files of an earlier run that this run did not produce are removed first.
+            gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > assets.txt
+            while IFS= read -r name; do
+              [ -n "$name" ] || continue
+              if [ ! -f "dist/$name" ]; then
+                echo "removing $name from the draft (not produced by this run)"
+                gh release delete-asset "$GITHUB_REF_NAME" "$name" --repo "$GITHUB_REPOSITORY" --yes
+              fi
+            done < assets.txt
             gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber dist/*
+            # R-241: the release may have been published while the files were replaced.
+            if [ "$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" != "true" ]; then
+              echo "::error::the release $GITHUB_REF_NAME was PUBLISHED while this run refreshed its files: its assets may be a mix of two runs. Check every file against SHA256SUMS and the signatures by hand before anyone uses it (docs/RELEASING.md, 'Verifying a release')"
+              exit 1
+            fi
             gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
           elif [ "$rc" = 0 ]; then
             echo "::error::the release $GITHUB_REF_NAME is already published: it is not changed. A published release is never replaced; release a new version (or the next -rc.N)."

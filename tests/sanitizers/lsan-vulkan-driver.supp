@@ -1,0 +1,15 @@
+# LeakSanitizer suppressions for ONE step of ci.yml: "GPU tests on Mesa lavapipe" of the
+# linux-x64-gcc-asan job (set there with LSAN_OPTIONS=suppressions=...). Not used anywhere else.
+#
+# Why: Mesa's lavapipe driver (mesa-vulkan-drivers 25.2.8 on ubuntu-24.04) sometimes leaks
+# allocations it makes inside vkEnumeratePhysicalDevices; the stacks run through libvulkan.so.1
+# (the Khronos loader) into the driver, which shows as an unknown module because the loader
+# unloads it at vkDestroyInstance. Seen once on 6578573, not on ce0849d with the same Mesa: a
+# flaky leak in the driver, not in the toolkit.
+#
+# A suppression matches when ANY frame of the leak's allocation stack matches, so these lines
+# silence only allocations made while the loader or the driver is on the stack. A leak of the
+# toolkit's own code (src/gpu/vulkan_backend.cpp included) is still reported and fails the step.
+leak:libvulkan.so
+leak:libvulkan_lvp.so
+leak:vkEnumeratePhysicalDevices

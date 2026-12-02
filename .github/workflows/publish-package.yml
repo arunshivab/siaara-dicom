@@ -10,10 +10,12 @@ name: publish-package
 # the release's SHA256SUMS and pushed as it is. A version on the feed cannot be replaced; a wrong
 # one has to be deleted by hand first (docs/RELEASING.md).
 #
-# Before the push the package's provenance is verified: its Sigstore attestation bundle (attached
-# to the release; or, while the repository is public, the attestation stored on GitHub) and/or its
-# SSH release signature against .github/release-signers of the tagged commit. At least one must
-# verify, or nothing is pushed.
+# Before the push: the tag must be on main (R-239), and the owner's SSH release signatures of
+# SHA256SUMS and of the package must both be attached and verify against .github/release-signers as
+# it is on origin/main (not as the tag has it), whose key must have the fingerprint pinned below.
+# The owner signs on his own computer (tools/release/sign-release.ps1); no key is held by GitHub.
+# The Sigstore attestation is checked as well when it can be (bundle attached, or the repository
+# public). Otherwise nothing is pushed.
 #
 # Release candidates (vX.Y.Z-rc.N, a pre-release) reach the feed only by a deliberate manual run
 # (RL-13): publishing an rc draft does not push it. Manual run (workflow_dispatch) for an existing
@@ -64,7 +66,26 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
-          fetch-depth: 1
+          fetch-depth: 0       # the history, for the is-on-main check
+      - name: The tag is on main; the release signer as main has it (R-239)
+        env:
+          RELEASE_SIGNER_FINGERPRINT: "SHA256:HzPifyVAJG0OGEi+Uw1ceVb7C44jrOoIWMIHlzc8Z5M"   # also in verify-release.yml
+        run: |
+          git fetch --no-tags origin main
+          tagged=$(git rev-parse HEAD)
+          if ! git merge-base --is-ancestor "$tagged" origin/main; then
+            echo "::error::$RELEASE_TAG ($tagged) is not on main: nothing is pushed"
+            exit 1
+          fi
+          echo "$RELEASE_TAG ($tagged) is on main"
+          signers="$RUNNER_TEMP/release-signers"
+          if git show origin/main:.github/release-signers > "$signers" 2>/dev/null; then
+            bash tools/release/check_signers.sh "$signers" "$RELEASE_SIGNER_FINGERPRINT"
+            echo "SIGNERS=$signers" >> "$GITHUB_ENV"
+          else
+            rm -f "$signers"
+            echo "::warning::origin/main has no .github/release-signers: the SSH signature cannot be checked"
+          fi
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1 (tag v4)
         with:
           global-json-file: global.json
@@ -75,12 +96,25 @@ jobs:
           mkdir dist
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
             --pattern "Siaara.$SIAARA_VERSION.nupkg" --pattern SHA256SUMS
-          # Optional: the attestation bundle and the SSH signature (the verify step needs one).
+          # Optional: the attestation bundle. The two SSH signatures are required (next steps).
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
             --pattern "Siaara.$SIAARA_VERSION.nupkg.sigstore.json" || true
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
-            --pattern "Siaara.$SIAARA_VERSION.nupkg.sig" || true
+            --pattern "Siaara.$SIAARA_VERSION.nupkg.sig" --pattern SHA256SUMS.sig || true
           ls -l dist
+      - name: The owner's SSH signatures of SHA256SUMS and the package verify (both required)
+        run: |
+          if [ -z "${SIGNERS:-}" ]; then
+            echo "::error::origin/main has no .github/release-signers: the owner's signatures cannot be checked, nothing is pushed"
+            exit 1
+          fi
+          for f in dist/SHA256SUMS "dist/Siaara.$SIAARA_VERSION.nupkg"; do
+            if [ ! -f "$f.sig" ]; then
+              echo "::error::$(basename "$f").sig is not attached to the release: the owner signs before publishing (tools/release/sign-release.ps1); nothing is pushed"
+              exit 1
+            fi
+            ssh-keygen -Y verify -f "$SIGNERS" -I release@siaara -n siaara-release -s "$f.sig" < "$f"
+          done
       - name: The package is the one the release lists
         run: |
           cd dist
@@ -90,37 +124,21 @@ jobs:
           sha256sum -c package.sha256
       - name: The package is whole (every runtime, licence, readme, documentation, nothing else)
         run: python3 tools/release/check_nupkg.py "dist/Siaara.$SIAARA_VERSION.nupkg" --version "$SIAARA_VERSION" --require-all-rids
-      - name: The package's provenance verifies (attestation and/or SSH release signature)
+      - name: The package's build provenance (attestation, when it can be checked)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
           pkg="dist/Siaara.$SIAARA_VERSION.nupkg"
           common=(--repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-ref "refs/tags/$RELEASE_TAG" --deny-self-hosted-runners)
-          ok=0
           if [ -f "$pkg.sigstore.json" ]; then
             echo "attestation: the bundle attached to the release"
             gh attestation verify "$pkg" --bundle "$pkg.sigstore.json" "${common[@]}"
-            ok=1
           elif [ "$REPO_PRIVATE" != "true" ]; then
             echo "attestation: no bundle attached; the attestation stored on GitHub"
             gh attestation verify "$pkg" "${common[@]}"
-            ok=1
           else
-            echo "attestation: no bundle attached and the repository is private: not checked"
-          fi
-          if [ -f "$pkg.sig" ] && [ -f .github/release-signers ]; then
-            echo "SSH release signature against .github/release-signers of $RELEASE_TAG"
-            ssh-keygen -Y verify -f .github/release-signers -I release@siaara -n siaara-release -s "$pkg.sig" < "$pkg"
-            ok=1
-          elif [ -f "$pkg.sig" ]; then
-            echo "::warning::$pkg.sig is attached but .github/release-signers is not in $RELEASE_TAG: the signature is not checked"
-          else
-            echo "SSH release signature: none attached"
-          fi
-          if [ "$ok" != 1 ]; then
-            echo "::error::neither an attestation nor an SSH release signature of $pkg could be verified: nothing is pushed (docs/RELEASING.md, \"Verifying a release\")"
-            exit 1
+            echo "::warning::no attestation bundle attached and the repository is private: the attestation is not checked (the owner's SSH signature was)"
           fi
       - name: Push to the feed
         env:

@@ -9,7 +9,9 @@ README.md, the nuspec (id, version, authors, licence file, NO dependency), and t
 under runtimes/<rid>/native for the runtimes present (--require-all-rids: all seven).
 Allow-list (R-218): the package may hold ONLY those files, an icon.png, and the OPC metadata that
 NuGet writes ([Content_Types].xml, _rels/.rels, package/services/metadata/core-properties/
-<32 hex digits>.psmdcp, or nuget.psmdcp in a deterministic pack). Any other entry fails the check and is named.
+<32 hex digits>.psmdcp, or nuget.psmdcp in a deterministic pack). Any other entry fails the check and is
+named. Every entry must be a regular file (or a folder entry): a symbolic link or other special entry
+fails (R-244).
 Consumer test: copies examples/csharp/QuickStart into the work folder with a nuget.config whose
 only source is a local folder holding the package, then restores, builds and runs it with a fresh
 package cache. The caller makes the network unusable (dead proxy) to prove nothing is fetched; the
@@ -19,6 +21,7 @@ import argparse
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import zipfile
@@ -56,6 +59,21 @@ def unexpected_entries(names):
     return sorted(bad)
 
 
+def special_entries(entries):
+    """Names of the zip entries that are not regular files or folders (Unix mode bits in the
+    external attributes: symbolic links, devices, pipes, sockets). Entries without a file type in
+    those bits (written on Windows, or permission bits only) are regular files."""
+    bad = []
+    for i in entries:
+        mode = (i.external_attr >> 16) & 0xFFFF
+        if not stat.S_IFMT(mode):
+            continue  # no file type bits (Windows, or permission bits only): a regular file
+        if stat.S_ISREG(mode) or (stat.S_ISDIR(mode) and i.filename.endswith("/")):
+            continue
+        bad.append(i.filename)
+    return sorted(bad)
+
+
 def check_content(path, version, require_all, listing):
     problems = []
     with zipfile.ZipFile(path) as z:
@@ -77,6 +95,8 @@ def check_content(path, version, require_all, listing):
             problems.append("missing native library: " + n)
     if not present:
         problems.append("no native library under runtimes/")
+    for n in special_entries(entries):
+        problems.append("entry is not a regular file (symbolic link or special file): " + n)
     if len(entries) != len(names):
         problems.append("the package has duplicate entries")
     for n in unexpected_entries(names):

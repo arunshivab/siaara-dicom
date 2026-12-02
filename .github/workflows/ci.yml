@@ -56,6 +56,14 @@ jobs:
           build/tests/siaara_tests tls/
       - name: GPU tests on Mesa lavapipe (software Vulkan driver and spirv-val, test-only oracles)
         if: matrix.name == 'linux-x64-gcc-asan'
+        # LeakSanitizer suppressions for THIS step only (approved 16 Nov 2026): Mesa's lavapipe
+        # driver sometimes leaks inside vkEnumeratePhysicalDevices (stacks through libvulkan.so.1
+        # into the unloaded driver, an "unknown module"; seen once on 6578573, not on ce0849d with
+        # the same Mesa 25.2.8). Only allocations with the loader or the driver on their stack are
+        # suppressed (tests/sanitizers/lsan-vulkan-driver.supp); a leak of the toolkit's own code
+        # still fails the step, and every other step runs without suppressions.
+        env:
+          LSAN_OPTIONS: suppressions=${{ github.workspace }}/tests/sanitizers/lsan-vulkan-driver.supp:print_suppressions=1
         run: |
           sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers spirv-tools
           build/tests/siaara_tests gpu/
