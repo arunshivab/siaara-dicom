@@ -32,8 +32,9 @@ C ABI version 1 (`SIAARA_ABI_VERSION`).
   members' names; the series of a study as added or by Series Number. From bytes in memory,
   read with the preview's untrusted limits and held to budgets for the grouping as a whole;
   every value returned as stored with a display-safe copy next to it; Patient's Name and ID
-  only when asked for. It shows what the files claim, not proof: run it in the preview's worker
-  process.
+  only when asked for. Each instance's read loss is 0 for a complete header (the header-only
+  read itself is not reported as a loss). It shows what the files claim, not proof: run it in
+  the preview's worker process.
 - A DICOMDIR can be read from bytes (`siaara_dicomdir_read_memory`, `Dicomdir.Read(ReadOnlySpan<byte>,
   ...)`): never touches the disk, File IDs as text (well formed or rejected), record and size
   limits on by default (100,000 records, 64 MiB, 64 KiB per value: a longer value is left out
@@ -60,7 +61,12 @@ C ABI version 1 (`SIAARA_ABI_VERSION`).
   can be chosen. Values, the read report and unchanged saves are the same in every mode.
 - Data dictionary and UID registry from the standard; a private-tag dictionary built only from
   vendor conformance statements (Siemens, GE, Philips, Canon/Toshiba, Varian, Elekta).
-- Access by tag, keyword, path and named module; DICOM JSON and XML.
+- Access by tag, keyword, path and named module; DICOM JSON and XML. A Person Name value that
+  has no PS3.18 / PS3.19 form (a fourth component group; in XML also a sixth component) is
+  written as vr UN with its exact bytes (InlineBinary), and SIAARA's readers give a UN value of
+  a standard tag with a single dictionary VR that VR back (bytes unchanged); strict writing
+  refuses such a value instead (`SIAARA_JSON_STRICT_PERSON_NAME`,
+  `DicomJsonOptions.StrictPersonName`).
 - Validation against the IOD of the SOP class, and a repair function with a report.
 - All Specific Character Sets of the standard, ISO 2022 code extensions included.
 

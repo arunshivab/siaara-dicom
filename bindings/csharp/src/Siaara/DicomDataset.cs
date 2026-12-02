@@ -18,6 +18,12 @@ public enum DicomJsonOptions
     StrictCharset = C.SIAARA_JSON_STRICT_CHARSET,
     /// <summary>Add "keyword" and "name" to private attributes the private dictionary knows (not PS3.18 members).</summary>
     PrivateNames = C.SIAARA_JSON_PRIVATE_NAMES,
+    /// <summary>
+    /// Fail (a <see cref="SiaaraException"/> with status Malformed) on a Person Name value with more than three
+    /// component groups, which has no PS3.18 form. By default such a value is written as vr "UN"
+    /// with its exact bytes (InlineBinary).
+    /// </summary>
+    StrictPersonName = C.SIAARA_JSON_STRICT_PERSON_NAME,
 }
 
 /// <summary>

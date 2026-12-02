@@ -77,7 +77,15 @@ private:
     }
 
     Status element(const Dataset& ds, const Element& e, Charset cs, std::uint32_t depth) {
-        const VR vr = e.is_encapsulated() ? VR::OB : e.vr == VR::None ? VR::UN : e.vr;
+        VR vr = e.is_encapsulated() ? VR::OB : e.vr == VR::None ? VR::UN : e.vr;
+        // A PN value with a fourth component group, or a group with a sixth component, has no
+        // PS3.19 A.1 form. By default it is written as UN with its exact bytes (InlineBinary);
+        // strict mode refuses it.
+        if (vr == VR::PN && !detail::person_name_fits(e.value.as_chars(), 3, 5)) {
+            if (opt_.person_name_unfit == PersonNameUnfit::Error)
+                return Status(Errc::Malformed, "PN value with more than 3 component groups or 5 components", 0, e.tag);
+            vr = VR::UN;
+        }
         out_.append("<DicomAttribute tag=\"");
         out_.append(detail::tag_hex(e.tag));
         out_.append("\" vr=\"");
@@ -375,6 +383,7 @@ private:
                     return Status::ok();
                 }
             }
+            if (e.vr == VR::UN && opt_.un_to_dictionary_vr) e.vr = detail::dictionary_vr_for_un(e.tag, bytes.size());
             e.value = detail::to_bytes(std::move(bytes));
             return Status::ok();
         }

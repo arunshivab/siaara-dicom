@@ -896,12 +896,13 @@ SIAARA_API siaara_status SIAARA_CALL siaara_dataset_to_json(const siaara_dataset
     return guarded([&]() -> siaara_status {
         if (!ds) return fail(Errc::InvalidArgument, "ds must not be NULL");
         if (flags & ~static_cast<uint32_t>(SIAARA_JSON_NUMBERS_AS_STRINGS | SIAARA_JSON_STRICT_CHARSET |
-                                           SIAARA_JSON_PRIVATE_NAMES))
+                                           SIAARA_JSON_PRIVATE_NAMES | SIAARA_JSON_STRICT_PERSON_NAME))
             return fail(Errc::InvalidArgument, "unknown flags");
         siaara::web::ModelWriteOptions opt;
         opt.json_private_names = (flags & SIAARA_JSON_PRIVATE_NAMES) != 0;
         opt.numbers_as_strings = (flags & SIAARA_JSON_NUMBERS_AS_STRINGS) != 0;
         opt.strict_charset = (flags & SIAARA_JSON_STRICT_CHARSET) != 0;
+        if (flags & SIAARA_JSON_STRICT_PERSON_NAME) opt.person_name_unfit = siaara::web::PersonNameUnfit::Error;
         std::string out;
         if (Status s = siaara::web::dataset_to_json(*ds_cast(ds), out, opt); !s) return fail(s);
         return copy_out(out, buf, cap, needed);

@@ -88,6 +88,7 @@ internal static class C
     public const int SIAARA_JSON_NUMBERS_AS_STRINGS = 1;
     public const int SIAARA_JSON_STRICT_CHARSET = 2;
     public const int SIAARA_JSON_PRIVATE_NAMES = 4;
+    public const int SIAARA_JSON_STRICT_PERSON_NAME = 8;
     public const int SIAARA_QIDO_STUDIES = 0;
     public const int SIAARA_QIDO_SERIES = 1;
     public const int SIAARA_QIDO_INSTANCES = 2;

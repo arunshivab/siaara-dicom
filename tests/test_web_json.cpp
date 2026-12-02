@@ -651,6 +651,92 @@ TEST_CASE("web/dicom xml details") {
     }
 }
 
+TEST_CASE("web/dicom xml and json PN values without a PS3.18 / PS3.19 form") {
+    // Fuzz finding (dicom_xml nightly, 17 Nov): a PN value with a fourth component group, or (XML)
+    // a sixth component, was written in a form SIAARA's own reader rejects. Default (Arun, 17 Nov
+    // and 3 Dec): written as vr UN with its exact bytes; strict mode refuses it.
+    const std::string four_groups = "a=b=c=d", six_components = "a^b^c^d^e^f";
+    ModelWriteOptions strict;
+    strict.person_name_unfit = PersonNameUnfit::Error;
+    for (const std::string& v : {four_groups, six_components, std::string("Doe^J\\") + four_groups}) {
+        Dataset ds;
+        ds.put(make(0x00100010, VR::PN, v));
+        std::string x;
+        REQUIRE(dataset_to_xml(ds, x).is_ok());
+        CHECK(x.find("vr=\"UN\"") != std::string::npos);
+        CHECK(x.find("<InlineBinary>") != std::string::npos);
+        auto back = dataset_from_xml(x);
+        REQUIRE(back.is_ok());
+        CHECK_EQ(std::string(back->find(0x00100010)->value.as_chars()), v);
+        x.clear();
+        CHECK(dataset_to_xml(ds, x, strict).code == Errc::Malformed);
+        // JSON carries a component group as one string: only the fourth group has no form.
+        std::string j;
+        REQUIRE(dataset_to_json(ds, j).is_ok());
+        auto jb = dataset_from_json(j);
+        REQUIRE(jb.is_ok());
+        CHECK_EQ(std::string(jb->find(0x00100010)->value.as_chars()), v);
+        j.clear();
+        if (v == six_components) {
+            CHECK(dataset_to_json(ds, j, strict).is_ok());
+            CHECK(j.find("\"vr\":\"PN\"") != std::string::npos);
+        } else {
+            CHECK(j.find("\"InlineBinary\"") == std::string::npos);
+            REQUIRE(dataset_to_json(ds, j).is_ok());
+            CHECK(j.find("\"vr\":\"UN\"") != std::string::npos);
+            CHECK(j.find("\"InlineBinary\"") != std::string::npos);
+            j.clear();
+            CHECK(dataset_to_json(ds, j, strict).code == Errc::Malformed);
+        }
+    }
+    // Three groups of five components are still written as PersonName elements.
+    Dataset ok;
+    ok.put(make(0x00100010, VR::PN, "a^b^c^d^e=f=g^h"));
+    std::string x;
+    REQUIRE(dataset_to_xml(ok, x, strict).is_ok());
+    CHECK(x.find("<InlineBinary>") == std::string::npos);
+    auto back = dataset_from_xml(x);
+    REQUIRE(back.is_ok());
+    CHECK_EQ(std::string(back->find(0x00100010)->value.as_chars()), std::string("a^b^c^d^e=f=g^h"));
+    // The UN carrier reads back as PN (the dictionary VR), bytes unchanged; a private tag and the
+    // option switched off keep UN.
+    {
+        Dataset ds;
+        ds.put(make(0x00100010, VR::PN, four_groups));
+        ds.put(make(0x00090010, VR::LO, "ACME"));
+        ds.put(make(0x00091001, VR::PN, four_groups));
+        std::string j, x2;
+        REQUIRE(dataset_to_json(ds, j).is_ok());
+        REQUIRE(dataset_to_xml(ds, x2).is_ok());
+        auto jb = dataset_from_json(j);
+        auto xb = dataset_from_xml(x2);
+        REQUIRE(jb.is_ok());
+        REQUIRE(xb.is_ok());
+        CHECK(jb->find(0x00100010)->vr == VR::PN);
+        CHECK(xb->find(0x00100010)->vr == VR::PN);
+        CHECK(jb->find(0x00091001)->vr == VR::UN);
+        CHECK_EQ(std::string(jb->find(0x00091001)->value.as_chars()), four_groups);
+        ModelReadOptions keep;
+        keep.un_to_dictionary_vr = false;
+        auto jk = dataset_from_json(j, keep);
+        REQUIRE(jk.is_ok());
+        CHECK(jk->find(0x00100010)->vr == VR::UN);
+        // A UN value whose length does not fit the dictionary VR stays UN (Rows is US, 2 bytes).
+        auto odd = dataset_from_json(R"({"00280010":{"vr":"UN","InlineBinary":"AQID"}})");
+        REQUIRE(odd.is_ok());
+        CHECK(odd->find(0x00280010)->vr == VR::UN);
+    }
+    // The minimised fuzz input: accepted, and written back in a form that reads back.
+    const char* doc =
+        "<NativeDicomModel><DicomAttribute tag=\"00100010\" vr=\"PN\"><InlineBinary>Xl5eXl4=</InlineBinary>"
+        "</DicomAttribute></NativeDicomModel>";
+    auto d = dataset_from_xml(doc);
+    REQUIRE(d.is_ok());
+    std::string again;
+    REQUIRE(dataset_to_xml(*d, again).is_ok());
+    REQUIRE(dataset_from_xml(again).is_ok());
+}
+
 TEST_CASE("web/dicom xml every truncation and random corruption never crash") {
     const Dataset ds = every_vr();
     std::string x;

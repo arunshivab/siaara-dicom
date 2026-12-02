@@ -1,6 +1,8 @@
 // SIAARA DICOM Toolkit - value helpers shared by the DICOM JSON and XML encoders.
 #include "web/dicom_model.hpp"
 
+#include "dict/dictionary.hpp"
+
 #include "core/number.hpp"
 
 #include <cmath>
@@ -60,6 +62,31 @@ bool is_ascii(std::string_view s) noexcept {
     for (char c : s)
         if (static_cast<unsigned char>(c) >= 0x80) return false;
     return true;
+}
+
+bool person_name_fits(std::string_view raw, std::size_t max_groups, std::size_t max_components) {
+    for (const auto v : split_values(raw, VR::PN)) {
+        std::size_t groups = 1, components = 1;
+        for (const char c : v) {
+            if (c == '=') {
+                if (++groups > max_groups) return false;
+                components = 1;
+            } else if (c == '^' && max_components && ++components > max_components) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+VR dictionary_vr_for_un(Tag tag, std::size_t n) noexcept {
+    if (tag_is_private(tag)) return VR::UN;
+    const dict::Entry* d = dict::lookup(tag);
+    if (!d || d->vr_alt != VR::None || d->vr_alt2 != VR::None) return VR::UN;
+    const VR v = d->vr;
+    if (v == VR::None || v == VR::UN || v == VR::SQ || !vr_is_known(v)) return VR::UN;
+    if (const std::size_t w = vr_value_size(v); w > 1 && n % w) return VR::UN;  // fixed-size values only
+    return v;
 }
 
 Charset charset_of(const Dataset& ds, Charset inherited, std::string& name_out) {

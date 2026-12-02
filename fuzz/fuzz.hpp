@@ -41,7 +41,8 @@ struct Registrar {
 };
 
 [[noreturn]] inline void fail(const char* file, int line, const char* what) {
-    std::fprintf(stderr, "FUZZ_REQUIRE failed at %s:%d: %s\n", file, line, what);
+    // "ERROR:" in the line: libFuzzer's fork mode copies only such lines of a job's log.
+    std::fprintf(stderr, "ERROR: FUZZ_REQUIRE failed at %s:%d: %s\n", file, line, what);
     std::fflush(stderr);
     std::abort();
 }

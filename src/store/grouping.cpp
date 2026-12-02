@@ -272,7 +272,9 @@ void Grouping::add_file(std::string_view name, const std::uint8_t* data, std::si
 
     GroupedInstance in;
     in.file = file_index;
-    in.read_loss = file->read_loss;
+    // The grouping always reads headers only: that is not a loss, so kReadHeaderOnly is left out
+    // (a complete header reads 0, as the API documents).
+    in.read_loss = file->read_loss & ~static_cast<std::uint32_t>(DicomFile::kReadHeaderOnly);
     std::uint64_t cost = 0;
     auto take_text = [&](TextField field, Tag tag) {
         GroupText& t = in.text[idx(field)];
