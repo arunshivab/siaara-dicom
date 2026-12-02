@@ -25,6 +25,8 @@ struct BulkReference {
     std::string uri;  // BulkDataURI (JSON) or BulkData uri / "uuid:<uuid>" (XML)
 };
 
+enum class PersonNameUnfit { Encode, Error };
+
 struct ModelWriteOptions {
     // Called for every non-sequence element; returning a URI writes BulkDataURI (JSON) or
     // <BulkData uri=...> (XML) instead of the value. Default: every value inline.
@@ -47,6 +49,11 @@ struct ModelWriteOptions {
     // Off by default: they are not members of the PS3.18 F.2 attribute object (readers that follow
     // PS3.18 ignore them; SIAARA's own JSON reader does).
     bool json_private_names = false;
+    // A PN value with more than three component groups ('='), or (XML) a group with more than
+    // five components ('^'), has no PS3.18 F.2.2 / PS3.19 A.1 form that reads back as the same
+    // value. Encode (default): the attribute is written with vr UN and its exact bytes as
+    // InlineBinary. Error: the write fails with Errc::Malformed naming the tag.
+    PersonNameUnfit person_name_unfit = PersonNameUnfit::Encode;
     std::uint32_t max_depth = 64;   // sequence nesting
 };
 
@@ -77,6 +84,11 @@ struct ModelReadOptions {
     // An InlineBinary Pixel Data (7FE0,0010) value that is a complete encapsulated stream
     // (items + sequence delimiter) is turned back into fragments.
     bool detect_encapsulated = true;
+    // An InlineBinary value with vr UN on a standard (non-private) tag whose dictionary entry has
+    // exactly one VR (not SQ) gets that VR back; the bytes are unchanged. This is how SIAARA's
+    // writers carry a value that has no PS3.18 / PS3.19 form (a PN with a fourth component group).
+    // When false, such an element stays UN.
+    bool un_to_dictionary_vr = true;
 };
 
 namespace detail {
@@ -115,6 +127,12 @@ std::optional<Tag> parse_tag_hex(std::string_view s) noexcept;
 Bytes to_bytes(std::vector<std::uint8_t>&& v);
 Bytes to_bytes(std::string&& s);
 bool is_ascii(std::string_view s) noexcept;
+// True when every value of a PN attribute has at most max_groups component groups and each group
+// at most max_components components (0: not checked).
+bool person_name_fits(std::string_view raw, std::size_t max_groups, std::size_t max_components);
+// The dictionary VR for a UN value of `n` bytes on a standard tag (see
+// ModelReadOptions::un_to_dictionary_vr), or VR::UN when there is no single fitting VR.
+VR dictionary_vr_for_un(Tag tag, std::size_t n) noexcept;
 // Applies the ISO_IR 192 rule of ModelReadOptions::set_utf8_charset.
 void apply_utf8_charset(Dataset& ds, bool any_non_ascii);
 // Encodes one numeric binary value (US, SS, UL, SL, SV, UV, FL, FD) from text. Appends LE bytes.

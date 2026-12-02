@@ -447,8 +447,21 @@ TEST_CASE("grouping: not DICOM, damaged, per-file limits and the total budgets")
             CHECK_EQ(issues[i].kind, SIAARA_GISSUE_SKIPPED);
             CHECK_EQ(issues[i].reason, SIAARA_GSKIP_NOT_DICOM);
         }
-        CHECK(g.instance(0).read_loss != 0u);  // what was read is kept, flagged incomplete
+        // Cut inside the pixel data, which a grouping never reads: the header is complete and the
+        // header-only read itself is not reported as a loss (Arun, 25 Nov), so read_loss is 0.
+        CHECK_EQ(g.instance(0).read_loss, 0u);
         CHECK_EQ(g.status(SIAARA_GLEVEL_ISSUE, 1, SIAARA_GFIELD_NAME), SIAARA_GTEXT_OK);
+    }
+    {  // a cut inside the header is still reported; the header-only bit never is
+        Grouping g;
+        CHECK_EQ(g.add("whole", good), SIAARA_OK);
+        std::vector<std::uint8_t> cut(good.begin(), good.begin() + static_cast<std::ptrdiff_t>(good.size() / 3));
+        CHECK_EQ(g.add("cut", cut), SIAARA_OK);
+        const siaara_grouping_summary s = g.result();
+        for (uint32_t i = 0; i < s.instances; ++i) CHECK_EQ(g.instance(i).read_loss & SIAARA_READ_HEADER_ONLY, 0u);
+        bool cut_flagged = false;
+        for (uint32_t i = 0; i < s.instances; ++i) cut_flagged = cut_flagged || g.instance(i).read_loss != 0u;
+        CHECK(s.skipped == 1u || cut_flagged);
     }
     {  // max_files, max_file_bytes, max_total_bytes (sticky: smaller files after it are skipped too)
         siaara_grouping_options o = grouping_synth::options();

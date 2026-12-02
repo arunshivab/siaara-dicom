@@ -71,6 +71,13 @@ private:
     Status element(const Dataset& ds, const Element& e, Charset cs, std::uint32_t depth) {
         VR vr = e.vr == VR::None ? VR::UN : e.vr;
         if (e.is_encapsulated()) vr = VR::OB;  // PS3.5 A.4: encapsulated pixel data is OB
+        // A PN value with a fourth component group has no PS3.18 F.2.2 form. By default it is
+        // written as UN with its exact bytes (InlineBinary); strict mode refuses it.
+        if (vr == VR::PN && !detail::person_name_fits(e.value.as_chars(), 3, 0)) {
+            if (opt_.person_name_unfit == PersonNameUnfit::Error)
+                return Status(Errc::Malformed, "PN value with more than 3 component groups", 0, e.tag);
+            vr = VR::UN;
+        }
         out_.append("{\"vr\":\"");
         out_.append(vr_name(vr));
         out_.push_back('"');
@@ -319,6 +326,7 @@ private:
                     return Status::ok();
                 }
             }
+            if (e.vr == VR::UN && opt_.un_to_dictionary_vr) e.vr = detail::dictionary_vr_for_un(e.tag, bytes.size());
             e.value = detail::to_bytes(std::move(bytes));
             return Status::ok();
         }

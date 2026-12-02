@@ -457,8 +457,11 @@ enum {
     SIAARA_JSON_DEFAULT = 0,
     SIAARA_JSON_NUMBERS_AS_STRINGS = 1, /* DS and IS values as JSON strings */
     SIAARA_JSON_STRICT_CHARSET = 2,     /* fail instead of writing U+FFFD for unconvertible text */
-    SIAARA_JSON_PRIVATE_NAMES = 4       /* add "keyword" / "name" to private attributes the private
+    SIAARA_JSON_PRIVATE_NAMES = 4,      /* add "keyword" / "name" to private attributes the private
                                            dictionary knows (not PS3.18 members; readers ignore them) */
+    SIAARA_JSON_STRICT_PERSON_NAME = 8  /* fail (SIAARA_ERR_MALFORMED) on a PN value with more than three
+                                           component groups, which has no PS3.18 form; by default such
+                                           a value is written as vr "UN" with its exact bytes (InlineBinary) */
 };
 
 /* Encodes a data set as one DICOM JSON object (UTF-8, compact). Buffer rules as for strings:
