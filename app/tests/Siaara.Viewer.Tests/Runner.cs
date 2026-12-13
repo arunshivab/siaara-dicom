@@ -176,6 +176,7 @@ internal static class Program
         {
             CoreTests.Register();
             CryptoTests.Register();
+            AgentTests.Register();
             StoreImportTests.Register();
             ImagingTests.Register();
             MeasureTests.Register();
