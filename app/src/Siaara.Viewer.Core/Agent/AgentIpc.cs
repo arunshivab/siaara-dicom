@@ -67,10 +67,16 @@ public static class AgentProtocol
             return PipeName + "-" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(sid)))[..16];
         }
         string? runtime = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
-        return !string.IsNullOrEmpty(runtime) && Path.IsPathRooted(runtime) && paths.BaseFolder == Settings.AppPaths.ForCurrentUser().BaseFolder
+        string path = !string.IsNullOrEmpty(runtime) && Path.IsPathRooted(runtime) && paths.BaseFolder == Settings.AppPaths.ForCurrentUser().BaseFolder
             ? Path.Combine(runtime, "siaara", "agent.sock")
             : Path.Combine(paths.BaseFolder, "agent.sock");
+        // A unix socket path is at most 104 bytes on macOS (108 on Linux): a long data folder gets a private folder in /tmp.
+        return Encoding.UTF8.GetByteCount(path) <= MaxSocketPathBytes ? path
+            : Path.Combine("/tmp", "siaara-" + LocalAccounts.CurrentUid().ToString(System.Globalization.CultureInfo.InvariantCulture), "agent.sock");
     }
+
+    /// <summary>The longest unix socket path used (macOS allows 104 bytes).</summary>
+    public const int MaxSocketPathBytes = 100;
 
     /// <summary>A success response.</summary>
     /// <param name="type">The request type it answers.</param>
@@ -188,8 +194,10 @@ public sealed class AgentIpcServer : IAsyncDisposable
         string dir = Path.GetDirectoryName(Path.GetFullPath(path)) ?? ".";
         if (!Directory.Exists(dir))
         {
-            Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-                | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
+            // Service: others pass through to the socket (its own mode and group decide); per-user: the owner only.
+            Directory.CreateDirectory(dir, access.Mode == AgentMode.Service
+                ? UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute
+                : UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
         if (File.Exists(path))
         {

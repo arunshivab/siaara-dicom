@@ -41,7 +41,7 @@ internal static class AgentTests
 
     private static string Endpoint() => OperatingSystem.IsWindows()
         ? "SiaaraAgentTest-" + Guid.NewGuid().ToString("N")[..8]
-        : Path.Combine(T.NewTempDir("ipc"), "agent.sock");
+        : "/tmp/siaara-test-" + Guid.NewGuid().ToString("N")[..12] + ".sock"; // short: macOS allows 104 bytes
 
     private static AgentIpcServer Start(string endpoint, AgentAccess access, IAgentRequestHandler handler) =>
         OperatingSystem.IsWindows() ? AgentIpcServer.StartPipe(endpoint, access, handler) : AgentIpcServer.StartUnix(endpoint, access, handler);
