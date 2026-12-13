@@ -400,7 +400,10 @@ internal static class Installer
         return null;
     }
 
-    /// <summary>Copies the program folder (overwriting older files).</summary>
+    /// <summary>
+    /// Copies the program folder (overwriting older files). Unix: folders 0755 and files 0644 (0755 when executable),
+    /// whatever the installer's umask, so only root can change the program (Q50).
+    /// </summary>
     public static void CopyProgram(string from, string to)
     {
         string a = Path.GetFullPath(from).TrimEnd(Path.DirectorySeparatorChar), b = Path.GetFullPath(to).TrimEnd(Path.DirectorySeparatorChar);
@@ -408,14 +411,29 @@ internal static class Installer
         {
             return;
         }
+        const UnixFileMode R = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
+        const UnixFileMode X = UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
+        void Folder(string dir)
+        {
+            Directory.CreateDirectory(dir);
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(dir, R | X);
+            }
+        }
+        Folder(b);
         foreach (string dir in Directory.GetDirectories(a, "*", SearchOption.AllDirectories))
         {
-            Directory.CreateDirectory(Path.Combine(b, Path.GetRelativePath(a, dir)));
+            Folder(Path.Combine(b, Path.GetRelativePath(a, dir)));
         }
-        Directory.CreateDirectory(b);
         foreach (string f in Directory.GetFiles(a, "*", SearchOption.AllDirectories))
         {
-            File.Copy(f, Path.Combine(b, Path.GetRelativePath(a, f)), overwrite: true);
+            string target = Path.Combine(b, Path.GetRelativePath(a, f));
+            File.Copy(f, target, overwrite: true);
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(target, (File.GetUnixFileMode(f) & UnixFileMode.UserExecute) != 0 ? R | X : R);
+            }
         }
     }
 
