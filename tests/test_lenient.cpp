@@ -617,6 +617,25 @@ TEST_CASE("lenient F4: single-frame codestream smaller than bogus Rows/Columns s
     }
 }
 
+TEST_CASE("lenient F4 / R-261: a codestream larger on one axis never replaces Rows/Columns") {
+    // The 12 Dec nightly fuzz input declared 8 x 8 and carried a 3 x 63744 codestream: smaller in
+    // width, so the old rule took the codestream size (2,988 times the declared pixels) and the
+    // crop limit never fired. Now the declared size is kept and the frame is refused.
+    const auto f = fi(8, 6, 1, 8, 8, false);  // codestream: 8 rows, 6 columns
+    const Buf px = samples(f, [](std::size_t i) { return ramp(i, 256); });
+    for (Enc e : {Enc::JpegLossless, Enc::J2k, Enc::JpegLs}) {
+        // Data set 2 x 16: the codestream is narrower (6 < 16) but 4 times taller (8 > 2 x 2).
+        const Outcome o = run(dataset(2, 16, 1, 8, 8, false, {encode(e, px, f)}), ts_of(e));
+        CHECK(o.strict_refused);
+        CHECK(!o.lenient_ok);
+        CHECK(!has(o.decode_warnings, W::SizeFromCodestream));
+        // Data set 7 x 16: taller within the crop margin, narrower: still not a size replacement.
+        const Outcome p = run(dataset(7, 16, 1, 8, 8, false, {encode(e, px, f)}), ts_of(e));
+        CHECK(!p.lenient_ok);
+        CHECK(!has(p.decode_warnings, W::SizeFromCodestream));
+    }
+}
+
 TEST_CASE("lenient F2: a broken private sequence is kept as UN bytes and parsing resumes") {
     Buf b = pixel_module(2, 2, 8, 8);
     Buf junk = {0x20, 0x01, 0x00, 0x10, 'L', 'O', 0x00, 0x04, 'A', 'B', 'C', 'D'};  // not an item

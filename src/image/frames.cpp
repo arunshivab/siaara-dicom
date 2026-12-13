@@ -624,7 +624,11 @@ void FrameReader::probe_first_frame() {
     }
     const std::uint32_t sh = h.height != 0 ? h.height : info_.rows;
     if (info_.number_of_frames == 1 && h.width >= 1 && h.width <= 0xFFFF && sh >= 1 && sh <= 0xFFFF &&
-        (h.width < info_.columns || sh < info_.rows)) {
+        // R-261: only a codestream no larger on BOTH axes (and smaller on one) replaces Columns x
+        // Rows, as SizeFromCodestream says. A codestream larger on either axis keeps the declared
+        // size and goes through make_plan's crop check (max_crop_factor) or is Malformed, so a
+        // tiny codestream cannot make a small image cost the memory and time of a huge one.
+        h.width <= info_.columns && sh <= info_.rows && (h.width < info_.columns || sh < info_.rows)) {
         attr(FrameWarningCode::SizeFromCodestream, "Columns x Rows " + size_text(info_.columns, info_.rows) +
                                                        " replaced by the codestream size " + size_text(h.width, sh));
         info_.columns = h.width;
