@@ -293,6 +293,8 @@ internal static class NetworkTests
             T.Check(await UntilAsync(() => scp.Stats.Stored == 10 && scp.Stats.Rejected >= 2 && scp.Stats.Echoes >= 1, 5000).ConfigureAwait(false));
             T.Check(await UntilAsync(() => row.IsFinished, 12000).ConfigureAwait(false));
             T.Eq(row.State, NetworkJobState.Completed);
+            // The row is shown finished just before its audit line is written.
+            T.Check(await UntilAsync(() => Audit(env, "scp.receive").Count == 1, 5000).ConfigureAwait(false));
             AuditEntry rec = Audit(env, "scp.receive").Single();
             T.Eq(rec.Data["stored"], "10");
             T.Eq(rec.Data["ae"], "MODALITY");
