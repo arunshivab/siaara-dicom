@@ -823,3 +823,25 @@ TEST_CASE("web/dicom json and xml decode before splitting; UN re-typing only for
     CHECK(st.code == Errc::Malformed);
     CHECK(st.message.find("(0008,0090)") != std::string::npos);
 }
+
+TEST_CASE("web/dicom json T-4: an item with its own character set gets ISO_IR 192 when its text came in non-ASCII") {
+    // Item 1 has its own ISO_IR 100 and a non-ASCII name (UTF-8 in the JSON); item 2 has its own
+    // ISO_IR 100 and only ASCII text; item 3 has none of its own and a non-ASCII name.
+    auto d = dataset_from_json(
+        R"({"00080005":{"vr":"CS","Value":["ISO_IR 100"]},)"
+        R"("00321064":{"vr":"SQ","Value":[)"
+        R"({"00080005":{"vr":"CS","Value":["ISO_IR 100"]},"00100010":{"vr":"PN","Value":[{"Alphabetic":"Müller^Hans"}]}},)"
+        R"({"00080005":{"vr":"CS","Value":["ISO_IR 100"]},"00100010":{"vr":"PN","Value":[{"Alphabetic":"Doe^John"}]}},)"
+        R"({"00100010":{"vr":"PN","Value":[{"Alphabetic":"Gödel^Kurt"}]}}]}})");
+    REQUIRE(d.is_ok());
+    CHECK_EQ(*d->get_raw_string(0x00080005), "ISO_IR 192");
+    const Element* sq = d->find(0x00321064);
+    REQUIRE(sq != nullptr);
+    REQUIRE(sq->items.size() == 3u);
+    CHECK_EQ(*sq->items[0].get_raw_string(0x00080005), "ISO_IR 192");
+    CHECK_EQ(*sq->items[0].get_raw_string(0x00100010), "M\xC3\xBCller^Hans");   // bytes as sent
+    CHECK_EQ(*sq->items[1].get_raw_string(0x00080005), "ISO_IR 100");           // ASCII only: kept
+    CHECK(!sq->items[2].contains(0x00080005));
+    CHECK_EQ(sq->items[2].inherited_charset(), "ISO_IR 192");
+    CHECK_EQ(sq->items[0].inherited_charset(), "ISO_IR 192");
+}

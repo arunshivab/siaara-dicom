@@ -82,6 +82,8 @@ struct ModelReadOptions {
     std::vector<BulkReference>* unresolved = nullptr;
     // JSON/XML text is UTF-8. When any value is non-ASCII and the top-level Specific Character
     // Set is not ISO_IR 192, it is set to "ISO_IR 192" so the data set stays self-consistent.
+    // The same holds for a sequence item with its own (0008,0005) whose text (or that of items
+    // inheriting from it) is non-ASCII (T-4); an item whose text is all ASCII keeps its term.
     bool set_utf8_charset = true;
     // An InlineBinary Pixel Data (7FE0,0010) value that is a complete encapsulated stream
     // (items + sequence delimiter) is turned back into fragments.

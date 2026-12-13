@@ -371,11 +371,54 @@ bool parse_encapsulated_stream(const std::vector<std::uint8_t>& data, std::vecto
     return pos == n && fragments.size() >= 1;
 }
 
+namespace {
+// True when a text element that uses the character set holds a byte >= 0x80 in `ds` itself or in
+// an item below it that has no (0008,0005) of its own (an item with its own is a scope of its own).
+bool scope_has_non_ascii(const Dataset& ds) {
+    std::vector<const Dataset*> todo{&ds};
+    while (!todo.empty()) {
+        const Dataset* d = todo.back();
+        todo.pop_back();
+        for (const Element& e : d->elements()) {
+            if (e.vr == VR::SQ) {
+                for (const Dataset& item : e.items)
+                    if (!item.contains(tags::SpecificCharacterSet)) todo.push_back(&item);
+                continue;
+            }
+            if (!charset::vr_uses_character_set(e.vr)) continue;
+            for (std::uint8_t b : e.value.span())
+                if (b >= 0x80) return true;
+        }
+    }
+    return false;
+}
+}  // namespace
+
 void apply_utf8_charset(Dataset& ds, bool any_non_ascii) {
     if (!any_non_ascii) return;
     const auto raw = ds.get_raw_string(tags::SpecificCharacterSet);
-    if (raw && trim_value(*raw, VR::CS) == "ISO_IR 192") return;
-    (void)ds.set_string(tags::SpecificCharacterSet, VR::CS, "ISO_IR 192");
+    if (!raw || trim_value(*raw, VR::CS) != "ISO_IR 192") (void)ds.set_string(tags::SpecificCharacterSet, VR::CS, "ISO_IR 192");
+    // T-4 (14 Dec 2026): the readers hand every text value over as UTF-8, also inside a sequence
+    // item that carries its own (0008,0005). Such an item whose text (its own, or that of items
+    // inheriting from it) holds non-ASCII bytes gets ISO_IR 192 too, so the term describes the
+    // bytes; an item whose text is all ASCII keeps its term. The text itself is never changed.
+    std::vector<Dataset*> todo{&ds};
+    bool changed = false;
+    while (!todo.empty()) {
+        Dataset* d = todo.back();
+        todo.pop_back();
+        for (Element& e : d->elements()) {
+            if (e.vr != VR::SQ) continue;
+            for (Dataset& item : e.items) {
+                todo.push_back(&item);
+                const auto own = item.get_raw_string(tags::SpecificCharacterSet);
+                if (!own || trim_value(*own, VR::CS) == "ISO_IR 192" || !scope_has_non_ascii(item)) continue;
+                (void)item.set_string(tags::SpecificCharacterSet, VR::CS, "ISO_IR 192");
+                changed = true;
+            }
+        }
+    }
+    if (changed) propagate_inherited_charset(ds);
 }
 
 Status encode_number(VR vr, std::string_view text, bool is_json_string, std::vector<std::uint8_t>& out) {
