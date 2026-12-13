@@ -34,6 +34,7 @@ internal static class ImportCommand
         await output.WriteLineAsync("  audit trail: " + (d.AuditFiles.Count == 0 ? "none"
             : audit.Ok ? audit.Entries.ToString(CultureInfo.InvariantCulture) + " entries, checked: intact"
             : "NOT intact (" + audit.Problem + "); it is kept as it is and the link line says so")).ConfigureAwait(false);
+        await output.WriteLineAsync("  (images the earlier version only referenced where they were, outside its folder, are not included: import those with the viewer's Import)").ConfigureAwait(false);
         await output.WriteLineAsync("Nothing in that folder is changed. Images are copied and checked byte for byte; delete the folder yourself when satisfied.").ConfigureAwait(false);
         if (!yes)
         {
