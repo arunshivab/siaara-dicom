@@ -236,7 +236,8 @@ internal static class Installer
             await output.WriteLineAsync(UsersHint(type, os)).ConfigureAwait(false);
             return up ? 0 : 1;
         }
-        catch (InstallException e)
+        catch (Exception e) when (e is InstallException or IOException or UnauthorizedAccessException or KeyLockedException
+            or System.Security.Cryptography.CryptographicException or InvalidOperationException)
         {
             await output.WriteLineAsync("Install failed: " + e.Message).ConfigureAwait(false);
             undo.Run(output);

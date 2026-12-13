@@ -50,6 +50,15 @@ public sealed class WindowsKeyStoreProvider : IKeyProvider
     /// <returns>The provider (the key is created on first use).</returns>
     public static WindowsKeyStoreProvider SoftwareMachineKey(string keyName) => new(keyName, tpm: true, machineKey: true, SoftwareProvider);
 
+    /// <summary>Creates the key now when it does not exist yet (install: before the key ring is made).</summary>
+    public void EnsureCreated()
+    {
+        if (_tpm)
+        {
+            using CngKey k = OpenOrCreate();
+        }
+    }
+
     /// <summary>
     /// Gives the service account (and SYSTEM and Administrators) use of the machine key, and nobody else (install: the
     /// installer creates the key, the service uses it).

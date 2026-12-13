@@ -111,6 +111,7 @@ internal sealed class WindowsInstall : IOsInstall
         _root = WindowsKeyStoreProvider.TryTpm(RootKeyProviders.KeyName, machineKey: true)
             ?? WindowsKeyStoreProvider.SoftwareMachineKey(RootKeyProviders.KeyName);
         WindowsKeyStoreProvider root = _root;
+        root.EnsureCreated();
         undo.Add("the root key in the key store", root.DeleteKey);
         return root;
     }

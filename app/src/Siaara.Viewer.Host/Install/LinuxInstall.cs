@@ -53,7 +53,15 @@ internal sealed class LinuxInstall : IOsInstall
         }
         OsTool.Must("Creating the service user " + Account, "useradd",
             ["--system", "--no-create-home", "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin", "--user-group", Account]);
-        undo.Add("the user " + Account, () => OsTool.Must("Removing the user " + Account, "userdel", [Account]));
+        undo.Add("the user " + Account, () =>
+        {
+            // A service that failed to start may still be on its way down.
+            for (int i = 0; i < 60 && OsTool.Run("pgrep", ["-u", Account]).Code == 0; i++)
+            {
+                Thread.Sleep(500);
+            }
+            OsTool.Must("Removing the user " + Account, "userdel", [Account]);
+        });
     }
 
     public void CreateGroups(InstallType type, Undo undo)
@@ -188,6 +196,7 @@ internal sealed class LinuxInstall : IOsInstall
         undo.Add(UnitPath, () =>
         {
             OsTool.Run("systemctl", ["disable", "--now", UnitName]);
+            OsTool.Run("systemctl", ["reset-failed", UnitName]);
             File.Delete(UnitPath);
             OsTool.Run("systemctl", ["daemon-reload"]);
         });

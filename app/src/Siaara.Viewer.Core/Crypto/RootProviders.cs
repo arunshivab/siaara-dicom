@@ -126,7 +126,9 @@ public sealed class KeyFileProvider : IKeyProvider
             }
             CreateKeyFile(_path);
         }
-        if (!OperatingSystem.IsWindows() && !Platform.OwnerOnly.IsOwnerOnly(File.GetUnixFileMode(_path)))
+        // A systemd credential is systemd's (a read-only folder only this service can open, its mode set by systemd).
+        if (!OperatingSystem.IsWindows() && !_keyId.StartsWith("systemd-credential:", StringComparison.Ordinal)
+            && !Platform.OwnerOnly.IsOwnerOnly(File.GetUnixFileMode(_path)))
         {
             AppLog.Warn("keys", "the key file was readable by others; its mode was set to owner-only. Rotate the key (siaara-agent rotate-key).");
             File.SetUnixFileMode(_path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
