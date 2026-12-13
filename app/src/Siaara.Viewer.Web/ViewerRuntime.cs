@@ -129,7 +129,7 @@ public sealed class ViewerRuntime : IDisposable
         }, study is null ? "study not in the store" : null);
         try
         {
-            return Sessions.Create(studyInstanceUid);
+            return Sessions.Create(studyInstanceUid, ServicesFor(Core.Agent.CurrentUser.Value));
         }
         catch (SessionLimitException)
         {
@@ -139,34 +139,99 @@ public sealed class ViewerRuntime : IDisposable
         }
     }
 
-    /// <summary>Sign out / lock: closes every viewer session (and so its socket) and invalidates the session cookie;
-    /// every open page then leaves. Audited as session.signout.</summary>
+    /// <summary>Sign out / lock for the current user (B18): closes that user's viewer sessions (and so their sockets) and
+    /// ends all their browser sessions; their open pages then leave. Other users and the receiver are not affected.
+    /// Audited as session.signout.</summary>
     /// <param name="security">The app's launch security.</param>
     public void SignOut(Security.LaunchSecurity security)
     {
         ArgumentNullException.ThrowIfNull(security);
-        Sessions.CloseAll();
-        security.SignOut();
+        Core.Agent.SessionUser user = Core.Agent.CurrentUser.Value ?? security.Owner;
+        if (PerUserSettings)
+        {
+            Sessions.CloseUser(user.UserId);
+        }
+        else
+        {
+            Sessions.CloseAll(); // per-user and foreground modes: one owner, every viewer session is theirs
+        }
+        security.SignOut(user);
     }
+
+    /// <summary>Settings are kept per OS user (B17, service mode): personal fields per user, machine fields shared (admin only).</summary>
+    public bool PerUserSettings { get; init; }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SettingsStore> _userSettings = new(StringComparer.Ordinal);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, AnnotationStore> _userAnnotations = new(StringComparer.Ordinal);
+
+    /// <summary>The settings a user sees: in service mode the machine settings with their own personal fields.</summary>
+    /// <param name="user">The user, or null (the shared settings).</param>
+    /// <returns>The store.</returns>
+    public SettingsStore SettingsFor(Core.Agent.SessionUser? user)
+    {
+        if (!PerUserSettings || user is null)
+        {
+            return Settings;
+        }
+        return _userSettings.GetOrAdd(user.UserId, _ => new SettingsStore(Path.Combine(Paths.UsersFolder, user.FolderName, "settings.enc"), Files,
+            "user:" + user.FolderName, 1, Settings));
+    }
+
+    /// <summary>The settings of the current user (pages).</summary>
+    public UserPrefs CurrentPrefs => SettingsFor(Core.Agent.CurrentUser.Value).Current;
+
+    /// <summary>A user's annotations (B17): annotations/&lt;user&gt;/.</summary>
+    /// <param name="user">The user, or null (the shared store of this process's account).</param>
+    /// <returns>The store.</returns>
+    public AnnotationStore AnnotationsFor(Core.Agent.SessionUser? user) =>
+        user is null ? Annotations : _userAnnotations.GetOrAdd(user.UserId, _ => new AnnotationStore(Paths.AnnotationFolder, user.FolderName, Files));
+
+    /// <summary>The services of a user's viewer sessions.</summary>
+    /// <param name="user">The user, or null.</param>
+    /// <returns>The services.</returns>
+    public ViewerServices ServicesFor(Core.Agent.SessionUser? user) => user is null ? Sessions.Services
+        : Sessions.Services with { Settings = SettingsFor(user), Annotations = AnnotationsFor(user), User = user };
 
     /// <summary>Changes the settings and audits settings.change with the names of the settings that changed (a changed
     /// store folder as a path reference, never the path).</summary>
     /// <param name="change">Mutation of a copy of the settings.</param>
+    /// <exception cref="UnauthorizedAccessException">A machine setting (store, caches, network, agent) was changed by a user who is not an admin; nothing was saved.</exception>
     public void UpdateSettings(Action<UserPrefs> change)
     {
         ArgumentNullException.ThrowIfNull(change);
-        UserPrefs before = Settings.Current;
+        Core.Agent.SessionUser? user = Core.Agent.CurrentUser.Value;
+        SettingsStore mine = SettingsFor(user);
+        UserPrefs before = mine.Current;
         var fields = new Dictionary<string, string>();
         try
         {
-            Settings.Update(change);
+            if (mine.Machine is null)
+            {
+                Settings.Update(change);
+            }
+            else
+            {
+                // B17: personal fields go to the user's own file; machine fields only from an admin, to the machine file.
+                UserPrefs wanted = SettingsStore.Copy(before);
+                change(wanted);
+                IReadOnlyList<string> machine = PersonalSettings.MachineChanges(before, wanted);
+                if (machine.Count > 0 && user!.Role != Core.Agent.ViewerRole.Admin)
+                {
+                    throw new UnauthorizedAccessException("Only a SIAARA admin can change these settings: " + string.Join(", ", machine) + ".");
+                }
+                if (machine.Count > 0)
+                {
+                    Settings.Replace(PersonalSettings.Merge(wanted, Settings.Current));
+                }
+                mine.Replace(wanted);
+            }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             Audit.Append("settings.change", AuditOutcome.Failure, fields, Reason(e));
             throw;
         }
-        UserPrefs after = Settings.Current;
+        UserPrefs after = mine.Current;
         IReadOnlyList<string> changed = SettingsStore.ChangedNames(before, after);
         if (changed.Count == 0)
         {
@@ -190,6 +255,7 @@ public sealed class ViewerRuntime : IDisposable
     {
         ArgumentNullException.ThrowIfNull(study);
         var fields = new Dictionary<string, string> { ["patientKey"] = study.PatientKey, ["study"] = study.StudyInstanceUid };
+        RequireAdmin("study.delete", fields);
         Audit.AppendRequired("study.delete", AuditOutcome.Intent, fields);
         try
         {
@@ -215,6 +281,7 @@ public sealed class ViewerRuntime : IDisposable
     {
         ArgumentNullException.ThrowIfNull(study);
         var fields = new Dictionary<string, string> { ["patientKey"] = study.PatientKey };
+        RequireAdmin("patient.delete", fields);
         Audit.AppendRequired("patient.delete", AuditOutcome.Intent, fields);
         try
         {
@@ -244,6 +311,17 @@ public sealed class ViewerRuntime : IDisposable
         }
         Cache.Forget(sops);
         Thumbnails.Forget(sops);
+    }
+
+    // Q17: deleting studies and patients is for admins only (whatever the editable matrix says, M3c). A user who is not
+    // an admin is refused, and the refusal is audited.
+    private void RequireAdmin(string eventName, Dictionary<string, string> fields)
+    {
+        if (Core.Agent.CurrentUser.Value is { Role: not Core.Agent.ViewerRole.Admin })
+        {
+            Audit.Append(eventName, AuditOutcome.Failure, fields, "only a SIAARA admin may do this");
+            throw new UnauthorizedAccessException("Only a SIAARA admin may delete studies or patients.");
+        }
     }
 
     // Plain words for an audit reason: the toolkit's status text or the exception type, never a message

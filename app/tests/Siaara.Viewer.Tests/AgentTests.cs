@@ -7,7 +7,10 @@ using Siaara.Viewer.Core.Agent;
 using Siaara.Viewer.Core.Audit;
 using Siaara.Viewer.Core.Crypto;
 using Siaara.Viewer.Core.Network;
+using Siaara.Viewer.Core.Samples;
 using Siaara.Viewer.Core.Settings;
+using Siaara.Viewer.Core.Store;
+using Siaara.Viewer.Core.Viewing;
 using Siaara.Viewer.Host;
 using Siaara.Viewer.Host.Os;
 
@@ -379,6 +382,162 @@ internal static class AgentTests
             T.Check(AuditLog.Verify(paths.AuditFile, AuditKeys.UnderKeyRing(files), files).IsIntact);
             T.Check(all.All(f => ring.IsCurrent(EnvelopeHeader.Parse(File.ReadAllBytes(f.Path)).KekWrapped.Span)));
             T.Check(KeyRing.VerifyRecovery(paths.KeyRingFile, rk)); // the printed recovery key still works
+        });
+
+        T.Case("agent: several users in one agent: own sessions, settings, annotations and jobs; machine settings and deletes for admins; sign-out ends only that user's sessions (B15-B19)", async () =>
+        {
+            string data = T.NewTempDir("agent-users");
+            string dir = Path.Combine(data, "in");
+            SampleData.WriteCtSeries(dir, SampleData.Patient("MULTI^USER", "MU1"), 2, 32);
+            RunningViewer v = await ViewerHost.StartAsync(new HostOptions
+            {
+                DataDir = data,
+                MapStaticAssets = false,
+                Ring = TestKeys.Ring,
+                PeerCheck = false,
+                PerUserSettings = true,
+            }).ConfigureAwait(false);
+            await using (v.ConfigureAwait(false))
+            {
+                var alice = new SessionUser("alice", "u-alice", ViewerRole.Radiologist);
+                var bob = new SessionUser("bob", "u-bob", ViewerRole.Viewer);
+                var carol = new SessionUser("carol", "u-carol", ViewerRole.Admin);
+                T.Check(!v.Security.PeerCheckOn);
+                using HttpClient anon = TestHost.Client(v, cookie: false);
+                async Task<string> LaunchAs(SessionUser u)
+                {
+                    using HttpResponseMessage r = await TestHost.PostLaunchAsync(anon, v.Security.IssueLaunch(TimeSpan.FromSeconds(60), u).Secret).ConfigureAwait(false);
+                    T.Eq(r.StatusCode, HttpStatusCode.OK);
+                    return TestHost.CookieFrom(r, v)!;
+                }
+                async Task<HttpStatusCode> GetWith(string cookie)
+                {
+                    using var get = new HttpRequestMessage(HttpMethod.Get, "/api/health");
+                    get.Headers.Add("Cookie", v.Security.CookieName + "=" + cookie);
+                    using HttpResponseMessage r = await anon.SendAsync(get).ConfigureAwait(false);
+                    return r.StatusCode;
+                }
+                string aliceCookie = await LaunchAs(alice).ConfigureAwait(false);
+                string aliceCookie2 = await LaunchAs(alice).ConfigureAwait(false);
+                string bobCookie = await LaunchAs(bob).ConfigureAwait(false);
+                T.Check(aliceCookie != aliceCookie2 && aliceCookie != bobCookie);
+
+                // B17: personal settings per user; machine settings for admins only.
+                using (CurrentUser.Use(alice))
+                {
+                    v.Runtime.UpdateSettings(p => p.Theme = "light");
+                }
+                T.Eq(v.Runtime.SettingsFor(alice).Current.Theme, "light");
+                T.Eq(v.Runtime.SettingsFor(bob).Current.Theme, "dark");
+                T.Eq(v.Runtime.Settings.Current.Theme, "dark");
+                T.Check(File.Exists(Path.Combine(data, "users", "alice", "settings.enc")));
+                using (CurrentUser.Use(bob))
+                {
+                    bool refused = false;
+                    try
+                    {
+                        v.Runtime.UpdateSettings(p => p.StoreRoot = Path.Combine(data, "elsewhere"));
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        refused = true;
+                    }
+                    T.Check(refused);
+                    refused = false;
+                    try
+                    {
+                        v.Runtime.Network.Nodes.Save(new DimseNodeSetting { Name = "PACS", Host = "pacs.example.org", Port = 104, CalledAe = "PACS", CallingAe = "VIEWER" });
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        refused = true;
+                    }
+                    T.Check(refused);
+                }
+                T.Eq(v.Runtime.Settings.Current.StoreRoot, null);
+                using (CurrentUser.Use(carol))
+                {
+                    v.Runtime.UpdateSettings(p => p.DecodedCacheMegabytes = 512);
+                }
+                T.Eq(v.Runtime.SettingsFor(bob).Current.DecodedCacheMegabytes, 512); // machine settings are shared
+
+                // B17: annotations under the user's own folder.
+                using (CurrentUser.Use(alice))
+                {
+                    v.Runtime.AnnotationsFor(alice).SaveCalibration("1.2.3", 0.5);
+                }
+                T.Check(Directory.Exists(Path.Combine(data, "annotations", "alice")) && !Directory.Exists(Path.Combine(data, "annotations", "bob")));
+                T.Eq(v.Runtime.AnnotationsFor(bob).Load("1.2.3", 0).CalibrationMmPerPixel, null);
+
+                // Q17: deleting is for admins; a refusal deletes nothing and is audited.
+                await v.Runtime.Import.Start(new Core.Import.ImportRequest(dir)).Completion.ConfigureAwait(false);
+                StudyRow row = (await v.Runtime.Store.QueryStudiesAsync(new StudyQuery { Text = "MU1" }).ConfigureAwait(false)).Rows.Single();
+                using (CurrentUser.Use(alice))
+                {
+                    bool refused = false;
+                    try
+                    {
+                        await v.Runtime.DeleteStudyAsync(row).ConfigureAwait(false);
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        refused = true;
+                    }
+                    T.Check(refused);
+                }
+                T.Eq((await v.Runtime.Store.QueryStudiesAsync(new StudyQuery { Text = "MU1" }).ConfigureAwait(false)).Rows.Count, 1);
+
+                // B19: a job belongs to who started it; others do not see or cancel it; an admin does both.
+                using var hold = new SemaphoreSlim(0);
+                NetworkJob job;
+                using (CurrentUser.Use(alice))
+                {
+                    job = v.Runtime.Network.Jobs.Start(NetworkJobKind.Retrieve, "PACS", "alice's retrieve", null, 1, (j, ct) =>
+                    {
+                        hold.Wait(ct);
+                        return NetworkJobState.Completed;
+                    }, null);
+                }
+                T.Eq(job.Owner?.UserId, "u-alice");
+                T.Check(v.Runtime.Network.Jobs.SnapshotFor(alice).Contains(job) && !v.Runtime.Network.Jobs.SnapshotFor(bob).Contains(job));
+                T.Check(v.Runtime.Network.Jobs.SnapshotFor(carol).Contains(job));
+                T.Check(job.CanBeCancelledBy(alice) && !job.CanBeCancelledBy(bob) && job.CanBeCancelledBy(carol));
+                hold.Release();
+                await job.Completion.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+
+                // B17: a viewer session is its user's; another user's socket does not attach to it.
+                ViewerSession mine;
+                using (CurrentUser.Use(alice))
+                {
+                    mine = await v.Runtime.OpenStudyAsync(row.StudyInstanceUid).ConfigureAwait(false);
+                }
+                T.Eq(mine.User?.UserId, "u-alice");
+                (System.Net.WebSockets.ClientWebSocket? theirs, HttpStatusCode refusedCode) = await TestHost.ConnectAsync(v, mine.Id, cookie: true, v.Security.Origin, cookieValue: bobCookie).ConfigureAwait(false);
+                T.Check(theirs is null);
+                T.Eq(refusedCode, HttpStatusCode.NotFound);
+                (System.Net.WebSockets.ClientWebSocket? own, HttpStatusCode _) = await TestHost.ConnectAsync(v, mine.Id, cookie: true, v.Security.Origin, cookieValue: aliceCookie).ConfigureAwait(false);
+                T.Check(own is not null);
+                own?.Dispose();
+
+                // B18: signing out ends every session of that user and nobody else's.
+                using (CurrentUser.Use(alice))
+                {
+                    v.Runtime.SignOut(v.Security);
+                }
+                T.Eq(await GetWith(aliceCookie).ConfigureAwait(false), HttpStatusCode.Forbidden);
+                T.Eq(await GetWith(aliceCookie2).ConfigureAwait(false), HttpStatusCode.Forbidden);
+                T.Eq(await GetWith(bobCookie).ConfigureAwait(false), HttpStatusCode.OK);
+                T.Check(v.Runtime.Sessions.Get(mine.Id) is null);
+            }
+            // B17: audit lines name the OS user and the role used.
+            IReadOnlyList<AuditEntry> lines = AuditLog.ReadEntries(TestHost.AuditFile(data), TestKeys.Files);
+            AuditEntry themed = lines.Single(e => e.Event == "settings.change" && e.Outcome == AuditOutcome.Success && e.User == "os:alice");
+            T.Eq(themed.Role, "radiologist");
+            T.Check(lines.Any(e => e.Event == "settings.change" && e.Outcome == AuditOutcome.Failure && e.User == "os:bob" && e.Role == "viewer"));
+            T.Check(lines.Any(e => e.Event == "study.delete" && e.Outcome == AuditOutcome.Failure && e.User == "os:alice"));
+            T.Check(lines.Any(e => e.Event == "session.launch" && e.User == "os:bob" && e.Role == "viewer"));
+            T.Check(lines.Any(e => e.Event == "session.signout" && e.User == "os:alice"));
+            T.Check(lines.Any(e => e.Event == "study.open" && e.User == "os:alice"));
         });
     }
 }

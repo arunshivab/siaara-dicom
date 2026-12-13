@@ -1,7 +1,7 @@
 @* SIAARA Viewer. Copyright (c) Sthraas Intelligence Pvt Ltd. Root document (static); the routes are interactive (Blazor Server). *@
 @inject ViewerRuntime Rt
 <!DOCTYPE html>
-<html lang="en" data-theme="@(Rt.Settings.Current.Theme == "light" ? "light" : "dark")">
+<html lang="en" data-theme="@(Rt.CurrentPrefs.Theme == "light" ? "light" : "dark")">
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />

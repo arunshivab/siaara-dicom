@@ -138,6 +138,9 @@ internal static class AgentRunner
                     MapStaticAssets = o.MapStaticAssets,
                     Verbose = o.Verbose,
                     Ring = ring,
+                    // B15: in service mode the user comes from the agent's socket, not from the TCP peer; B17 per-user settings.
+                    PeerCheck = o.Mode != AgentMode.Service,
+                    PerUserSettings = o.Mode == AgentMode.Service,
                 }).ConfigureAwait(false);
 #pragma warning restore CA2000
             }
@@ -374,7 +377,8 @@ internal sealed class AgentHandler(AgentState state, AgentOptions options) : IAg
 
     private static JsonObject Launch(RunningViewer v, AgentRequest request)
     {
-        Web.Security.LaunchTicket t = v.Security.IssueLaunch(LaunchLifetime);
+        // B15: the token opens a session of this OS user, with the role worked out from their groups now.
+        Web.Security.LaunchTicket t = v.Security.IssueLaunch(LaunchLifetime, SessionUser.From(request.Caller, request.Role));
         v.Runtime.Audit.Append("launch.issued", AuditOutcome.Success, new Dictionary<string, string>
         {
             ["user"] = request.Caller.AuditName,

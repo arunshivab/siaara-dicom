@@ -47,6 +47,25 @@ internal static class TestHost
             IpHost = ipHost,
         });
 
+    /// <summary>The session cookie value a launch response set, or null.</summary>
+    public static string? CookieFrom(HttpResponseMessage launch, RunningViewer v)
+    {
+        if (!launch.Headers.TryGetValues("Set-Cookie", out IEnumerable<string>? values))
+        {
+            return null;
+        }
+        foreach (string c in values)
+        {
+            string prefix = v.Security.CookieName + "=";
+            if (c.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                int end = c.IndexOf(';', StringComparison.Ordinal);
+                return end < 0 ? c[prefix.Length..] : c[prefix.Length..end];
+            }
+        }
+        return null;
+    }
+
     public static string AuditFile(string dataDir) => Path.Combine(dataDir, "audit", "audit.rec");
 
     public static IReadOnlyList<AuditEntry> Alerts(string dataDir, string kind) =>

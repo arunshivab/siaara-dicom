@@ -34,7 +34,7 @@
 
     protected override void OnInitialized()
     {
-        var p = Rt.Settings.Current;
+        var p = Rt.CurrentPrefs;
         _theme = p.Theme;
         _store = p.StoreRoot;
         _calibration = p.DisplayCalibration;

@@ -186,6 +186,15 @@ public sealed class NetworkJob : IDisposable
     /// <returns>The new job, or null when this one cannot be retried.</returns>
     public NetworkJob? Retry() => CanRetry ? _retry!() : null;
 
+    /// <summary>Who started the job (B19), or null for the agent's own rows (the receiver).</summary>
+    public Agent.SessionUser? Owner { get; init; }
+
+    /// <summary>True when this user may cancel the job (B19: their own; an admin any).</summary>
+    /// <param name="user">The user, or null (the agent).</param>
+    /// <returns>True when allowed.</returns>
+    public bool CanBeCancelledBy(Agent.SessionUser? user) =>
+        user is null || user.Role == Agent.ViewerRole.Admin || (Owner is { } o && o.UserId == user.UserId);
+
     /// <summary>Asks the job to stop. The row shows "Cancelled" within one second; a connection that is still being
     /// opened is abandoned in the background.</summary>
     public void Cancel()
@@ -333,6 +342,13 @@ public sealed class NetworkJobs : IDisposable
     /// <summary>The most transfers that ever ran at the same time (tests).</summary>
     public int PeakRunning => Volatile.Read(ref _peak);
 
+    /// <summary>The rows a user may see (B19): their own jobs and the receiver's rows; an admin, or no user (the agent), sees all.</summary>
+    /// <param name="user">The user, or null.</param>
+    /// <returns>A snapshot, newest first.</returns>
+    public IReadOnlyList<NetworkJob> SnapshotFor(Agent.SessionUser? user) =>
+        user is null || user.Role == Agent.ViewerRole.Admin ? Snapshot()
+            : [.. Snapshot().Where(j => j.Kind == NetworkJobKind.Receive || (j.Owner is { } o && o.UserId == user.UserId))];
+
     /// <summary>Jobs that are queued or running.</summary>
     public int ActiveCount
     {
@@ -445,7 +461,7 @@ public sealed class NetworkJobs : IDisposable
             throw new NetworkException("The agent is stopping; no new transfer is started.");
         }
 #pragma warning disable CA2000 // Owned by the list (disposed when the row is dropped).
-        var job = new NetworkJob(this, kind, nodeName, title, studyInstanceUid, total);
+        var job = new NetworkJob(this, kind, nodeName, title, studyInstanceUid, total) { Owner = Agent.CurrentUser.Value };
 #pragma warning restore CA2000
         if (retry is not null)
         {

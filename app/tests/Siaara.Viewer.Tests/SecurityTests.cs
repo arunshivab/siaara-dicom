@@ -801,10 +801,14 @@ internal static partial class SecurityTests
                 using HttpClient anon = TestHost.Client(v, cookie: false);
                 using HttpResponseMessage launch = await TestHost.PostLaunchAsync(anon, v.Security.IssueLaunch().Secret).ConfigureAwait(false);
                 T.Eq(launch.StatusCode, HttpStatusCode.OK);
-                string setCookie = string.Join(";", launch.Headers.GetValues("Set-Cookie"));
-                T.Check(setCookie.Contains(v.Security.CookieValue, StringComparison.Ordinal) && !setCookie.Contains(oldCookie, StringComparison.Ordinal));
-                using HttpClient again = TestHost.Client(v, cookie: true);
-                T.Eq((await again.GetAsync(new Uri("/api/health", UriKind.Relative)).ConfigureAwait(false)).StatusCode, HttpStatusCode.OK);
+                string newCookie = TestHost.CookieFrom(launch, v)!;
+                T.Check(newCookie != oldCookie);
+                using HttpClient again = TestHost.Client(v, cookie: false);
+                using (var get = new HttpRequestMessage(HttpMethod.Get, "/api/health"))
+                {
+                    get.Headers.Add("Cookie", v.Security.CookieName + "=" + newCookie);
+                    T.Eq((await again.SendAsync(get).ConfigureAwait(false)).StatusCode, HttpStatusCode.OK);
+                }
             }
             T.Eq(AuditLog.ReadEntries(TestHost.AuditFile(data), TestKeys.Files).Count(e => e.Event == "session.signout"), 1);
         });

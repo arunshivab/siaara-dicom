@@ -49,13 +49,15 @@ public static class ViewSocketEndpoint
         }
         SessionRegistry reg = ctx.RequestServices.GetRequiredService<SessionRegistry>();
         ViewerSession? session = reg.Get(ctx.Request.Query["s"]);
-        if (session is null)
+        ViewerWebSession? web = LaunchSecurity.SessionOf(ctx);
+        // A viewer session belongs to the user who opened it (B17, B18): another user's socket does not attach to it.
+        if (session is null || web is null || (session.User is { } owner && !string.Equals(owner.UserId, web.User.UserId, StringComparison.Ordinal)))
         {
             ctx.Response.StatusCode = StatusCodes.Status404NotFound;
             return;
         }
         // Ends with the request, with a sign-out, or when the browser stops reading (the sink aborts).
-        using var life = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, sec.SessionToken);
+        using var life = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, web.Token);
         using WebSocket ws = await ctx.WebSockets.AcceptWebSocketAsync().ConfigureAwait(false);
         using var sink = new SocketSink(ws, life);
         Task sending = sink.RunAsync(life.Token);

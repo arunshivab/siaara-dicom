@@ -40,6 +40,12 @@ internal sealed record HostOptions
     /// <summary>Peer-user check (tests replace it to act as another user); null = the one of this OS.</summary>
     public Core.Platform.IPeerUserCheck? Peers { get; init; }
 
+    /// <summary>Check that connections come from this OS user (per-user and foreground; off in service mode, B15).</summary>
+    public bool PeerCheck { get; init; } = true;
+
+    /// <summary>Keep personal settings per OS user (service mode, B17).</summary>
+    public bool PerUserSettings { get; init; }
+
     /// <summary>The web page's port: null = the settings' choice (D6: 0 = random at each start).</summary>
     public int? WebPort { get; init; }
 
@@ -212,7 +218,7 @@ internal static class ViewerHost
             {
                 audit.Append("key.ring-copy-damaged", AuditOutcome.Failure, null, ring.CopyProblem);
             }
-            runtime = new ViewerRuntime(paths, settings, scheduler, store, audit, files, o.Secrets);
+            runtime = new ViewerRuntime(paths, settings, scheduler, store, audit, files, o.Secrets) { PerUserSettings = o.PerUserSettings };
             app = await BuildAndStartAsync(runtime, o, args).ConfigureAwait(false);
             LaunchSecurity security = app.Services.GetRequiredService<LaunchSecurity>();
             audit.Append("app.start", AuditOutcome.Success, new Dictionary<string, string>
@@ -287,7 +293,7 @@ internal static class ViewerHost
     {
         // Owned by the RunningViewer (disposed with it); the service container only holds a reference.
 #pragma warning disable CA2000
-        var security = new LaunchSecurity(runtime.Audit, o.Peers, o.IpHost);
+        var security = new LaunchSecurity(runtime.Audit, o.Peers, o.IpHost, o.PeerCheck);
 #pragma warning restore CA2000
         WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {

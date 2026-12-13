@@ -117,7 +117,8 @@ internal static class HostTests
                 T.Eq(launch.StatusCode, HttpStatusCode.OK);
                 string setCookie = string.Join(";", launch.Headers.GetValues("Set-Cookie")).ToLowerInvariant();
                 T.Check(setCookie.Contains("httponly", StringComparison.Ordinal) && setCookie.Contains("samesite=strict", StringComparison.Ordinal));
-                T.Check(setCookie.Contains(v.Security.CookieValue, StringComparison.Ordinal));
+                // Each launch opens its own session with its own cookie value (M3 Step 1, B15), never the secret.
+                T.Check(TestHost.CookieFrom(launch, v) is string own && own.Length == 64 && own != v.Security.CookieValue);
                 T.Check(!setCookie.Contains(secret, StringComparison.Ordinal));
                 // Host-only (no Domain), path /, no lifetime (a session cookie).
                 T.Check(!setCookie.Contains("domain=", StringComparison.Ordinal));

@@ -21,8 +21,9 @@ namespace Siaara.Viewer.Core.Viewing;
 /// <param name="Settings">Settings.</param>
 /// <param name="Annotations">Annotation store.</param>
 /// <param name="Audit">Audit log for image exports and annotation / calibration changes, or null (tests).</param>
+/// <param name="User">The session's user (B17: their annotations and settings, named in its audit lines), or null.</param>
 public sealed record ViewerServices(StoreService Store, RenderCache Cache, ToolkitScheduler Scheduler, SettingsStore Settings, AnnotationStore Annotations,
-                                    AuditLog? Audit = null);
+                                    AuditLog? Audit = null, Agent.SessionUser? User = null);
 
 /// <summary>Which display properties the viewports of the sync group share.</summary>
 /// <param name="Members">Viewport indexes in the group.</param>
@@ -175,6 +176,18 @@ public sealed class ViewerSession : IDisposable
     public Viewport GetViewport(int index) => _viewports[Math.Clamp(index, 0, MaxViewports - 1)];
 
     private UserPrefs Prefs => _svc.Settings.Current;
+
+    /// <summary>The session's user, or null.</summary>
+    public Agent.SessionUser? User => _svc.User;
+
+    // Audit lines of the session name its user (B17), whichever thread writes them.
+    private void WriteAudit(string eventName, string outcome, IReadOnlyDictionary<string, string>? fields = null, string? reason = null)
+    {
+        using (Agent.CurrentUser.Use(_svc.User ?? Agent.CurrentUser.Value))
+        {
+            _svc.Audit?.Append(eventName, outcome, fields, reason);
+        }
+    }
 
     /// <summary>
     /// Watches a background task: a failure is logged (exception type and toolkit status only) and
@@ -2223,7 +2236,7 @@ public sealed class ViewerSession : IDisposable
         };
         // Browser error names only ("NotAllowedError"); never image or patient data.
         string? why = succeeded || string.IsNullOrEmpty(reason) ? null : new string([.. reason.Where(char.IsAsciiLetterOrDigit).Take(64)]);
-        _svc.Audit?.Append("image.export", succeeded ? AuditOutcome.Success : AuditOutcome.Failure, fields, why);
+        WriteAudit("image.export", succeeded ? AuditOutcome.Success : AuditOutcome.Failure, fields, why);
     }
 
     /// <summary>Sets the cine rate of the active viewport.</summary>
@@ -2548,10 +2561,10 @@ public sealed class ViewerSession : IDisposable
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                 {
-                    _svc.Audit?.Append("calibration.change", AuditOutcome.Failure, calibration, Plain(e));
+                    WriteAudit("calibration.change", AuditOutcome.Failure, calibration, Plain(e));
                     throw;
                 }
-                _svc.Audit?.Append("calibration.change", AuditOutcome.Success, calibration);
+                WriteAudit("calibration.change", AuditOutcome.Success, calibration);
                 lock (_gate)
                 {
                     foreach (KeyValuePair<FrameKey, AnnotationDocument> kv in _docs.Where(k => k.Key.SopInstanceUid == img.Instance.SopInstanceUid))
@@ -2615,10 +2628,10 @@ public sealed class ViewerSession : IDisposable
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            _svc.Audit?.Append("annotation.change", AuditOutcome.Failure, fields, Plain(e));
+            WriteAudit("annotation.change", AuditOutcome.Failure, fields, Plain(e));
             throw;
         }
-        _svc.Audit?.Append("annotation.change", AuditOutcome.Success, fields);
+        WriteAudit("annotation.change", AuditOutcome.Success, fields);
     }
 
     private async Task ClearAnnotationsAsync(Viewport vp)

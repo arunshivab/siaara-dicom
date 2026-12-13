@@ -1,13 +1,21 @@
-@* SIAARA Viewer. Copyright (c) Sthraas Intelligence Pvt Ltd. Leaves the page for the signed-out page when the user signs out in any window (the cookie no longer works). *@
+@* SIAARA Viewer. Copyright (c) Sthraas Intelligence Pvt Ltd. Leaves the page for the signed-out page when this window's user signs out in any of their windows (their cookie no longer works). *@
 @implements IDisposable
 @inject Siaara.Viewer.Web.Security.LaunchSecurity Sec
 @inject NavigationManager Nav
+@inject Siaara.Viewer.Web.Security.CircuitUser Me
 
 @code {
     protected override void OnInitialized() => Sec.SignedOut += OnSignedOut;
 
-    private void OnSignedOut(object? sender, EventArgs e) =>
+    // Only this window's user's sign-out sends it away (B18); other users' windows stay.
+    private void OnSignedOut(object? sender, Siaara.Viewer.Web.Security.SignedOutEventArgs e)
+    {
+        if (Me.User is { } mine && !string.Equals(mine.UserId, e.User.UserId, StringComparison.Ordinal))
+        {
+            return;
+        }
         Siaara.Viewer.Core.Logging.AppLog.Observe(InvokeAsync(() => Nav.NavigateTo(Siaara.Viewer.Web.Security.LaunchSecurity.SignedOutPath, forceLoad: true)), "security", "leaving the page after sign-out");
+    }
 
     public void Dispose() => Sec.SignedOut -= OnSignedOut;
 }

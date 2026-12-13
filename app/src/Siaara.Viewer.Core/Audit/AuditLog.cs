@@ -67,7 +67,14 @@ public sealed record AuditVerification(bool IsIntact, int Lines, int FirstBadLin
 /// <param name="Outcome">Outcome.</param>
 /// <param name="Reason">Reason or empty.</param>
 /// <param name="Data">Data fields.</param>
-public sealed record AuditEntry(long Seq, string Event, string Outcome, string Reason, IReadOnlyDictionary<string, string> Data);
+public sealed record AuditEntry(long Seq, string Event, string Outcome, string Reason, IReadOnlyDictionary<string, string> Data)
+{
+    /// <summary>Who: "os:&lt;user&gt;" for a session's line (B17), else the agent's account name.</summary>
+    public string User { get; init; } = "";
+
+    /// <summary>The role used, or empty for the agent's own lines.</summary>
+    public string Role { get; init; } = "";
+}
 
 /// <summary>
 /// Append-only audit trail. Each entry is a JSON line carrying "seq" (1, 2, 3, ...), "prev" (the "mac" of the entry
@@ -342,7 +349,13 @@ public sealed class AuditLog : IDisposable
             w.WriteNumber("seq", seq);
             w.WriteString("ts", DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
             w.WriteString("event", eventName);
-            w.WriteString("user", user);
+            // B17: a session's lines name its OS user ("os:<name>") and the role used; the agent's own work keeps the account name.
+            Agent.SessionUser? who = Agent.CurrentUser.Value;
+            w.WriteString("user", who?.AuditName ?? user);
+            if (who is not null)
+            {
+                w.WriteString("role", Agent.RoleGroups.Name(who.Role));
+            }
             w.WriteString("outcome", outcome);
             if (!string.IsNullOrEmpty(reason))
             {
@@ -1052,7 +1065,7 @@ public sealed class AuditLog : IDisposable
                         }
                     }
                     entries.Add(new AuditEntry(r.TryGetProperty("seq", out JsonElement s) && s.TryGetInt64(out long seq) ? seq : 0,
-                        Text(r, "event"), Text(r, "outcome"), Text(r, "reason"), data));
+                        Text(r, "event"), Text(r, "outcome"), Text(r, "reason"), data) { User = Text(r, "user"), Role = Text(r, "role") });
                 }
                 catch (JsonException)
                 {
