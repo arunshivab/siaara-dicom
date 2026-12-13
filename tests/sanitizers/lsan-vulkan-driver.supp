@@ -2,14 +2,14 @@
 # linux-x64-gcc-asan job (set there with LSAN_OPTIONS=suppressions=...). Not used anywhere else.
 #
 # Why: Mesa's lavapipe driver (mesa-vulkan-drivers 25.2.8 on ubuntu-24.04) sometimes leaks
-# allocations it makes inside vkEnumeratePhysicalDevices; the stacks run through libvulkan.so.1
-# (the Khronos loader) into the driver, which shows as an unknown module because the loader
-# unloads it at vkDestroyInstance. Seen once on 6578573, not on ce0849d with the same Mesa: a
-# flaky leak in the driver, not in the toolkit.
+# allocations it makes inside vkEnumeratePhysicalDevices. Seen once on 6578573, not on ce0849d with
+# the same Mesa: a flaky leak in the driver, not in the toolkit.
 #
-# A suppression matches when ANY frame of the leak's allocation stack matches, so these lines
-# silence only allocations made while the loader or the driver is on the stack. A leak of the
-# toolkit's own code (src/gpu/vulkan_backend.cpp included) is still reported and fails the step.
-leak:libvulkan.so
+# R-256 (round 11, approved 13 Dec 2026): only the driver is named. The loader (libvulkan.so) and
+# vkEnumeratePhysicalDevices are no longer suppressed, because a suppression matches when ANY frame
+# of the allocation stack matches, and those two would also hide a toolkit leak reached through the
+# loader (a callback the loader calls). The step sets VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING=1
+# so the driver stays loaded and its frames keep their module name (otherwise they show as an
+# unknown module and nothing could name them). tests/sanitizers/leak_through_loader.c proves in
+# the same step that a leak through the loader still fails.
 leak:libvulkan_lvp.so
-leak:vkEnumeratePhysicalDevices

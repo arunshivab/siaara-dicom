@@ -4,25 +4,43 @@
 
 .DESCRIPTION
   The release key never leaves this computer (Arun, 18 Nov and 3 Dec 2026). For the draft release
-  of the given tag this script:
+  of the given tag this script, in this order:
     1. checks that the release is still a draft;
-    2. downloads Siaara.<label>.nupkg and SHA256SUMS into a new folder;
-    3. signs both with the release key (ssh-keygen asks for the passphrase, once per file);
-    4. verifies both signatures against .github/release-signers of the tagged commit, whose key
-       must have the pinned fingerprint;
-    5. attaches Siaara.<label>.nupkg.sig and SHA256SUMS.sig to the draft (replacing older ones).
-  SHA256SUMS lists every archive, so its signature covers them. Then publish the draft by hand.
+    2. reads .github/release-signers from main (as publish-package and verify-release do, R-252),
+       checks its release@siaara line and the pinned fingerprint, and keeps only that one checked
+       line for the verification in step 7 (R-257);
+    3. downloads SHA256SUMS and EVERY file it lists, plus the attestation bundles, into a new
+       folder, and checks every hash (R-247);
+    4. checks the build provenance attestation of every archive, SBOM and the package
+       (signer workflow release.yml, source ref the tag, self-hosted runners refused) (R-247);
+    5. shows the tag, its commit and every hash, and asks you to type the tag to go on (R-247);
+    6. signs Siaara.<label>.nupkg and SHA256SUMS (ssh-keygen asks for the passphrase, once per file);
+    7. verifies both signatures against the checked signer line;
+    8. checks again that the release is still a draft (R-253) and attaches
+       Siaara.<label>.nupkg.sig and SHA256SUMS.sig (replacing older ones only if they are there).
+  Nothing is signed before steps 1 to 5 have passed. SHA256SUMS lists every archive, so its
+  signature covers them. Then publish the draft by hand.
   Needs only Windows PowerShell 5.1, the GitHub CLI (gh, signed in) and the OpenSSH client that
   comes with Windows.
+
+  -NoAttestationOk (default: off) lets step 4 go on for a file that has no attestation that can
+  be checked (a private repository without GitHub Enterprise Cloud makes none); every such file
+  is listed before you confirm. A file whose attestation exists but does not verify always stops
+  the script.
+
+  -CheckSignersFile <path> only reads and checks a release-signers file (step 2) and exits; the
+  CI runs it on the committed .github/release-signers so the parsing cannot break unnoticed (R-258).
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File tools\release\sign-release.ps1 -Tag v0.1.0
 #>
 param(
-    [Parameter(Mandatory = $true)][string]$Tag,
+    [string]$Tag,
     [string]$Repo = "arunshivab/siaara-dicom",
     [string]$Key = (Join-Path $HOME ".ssh\siaara-release"),
-    [string]$WorkDir = (Join-Path $HOME "siaara-release-sign")
+    [string]$WorkDir = (Join-Path $HOME "siaara-release-sign"),
+    [switch]$NoAttestationOk,
+    [string]$CheckSignersFile
 )
 $ErrorActionPreference = "Stop"
 $Fingerprint = "SHA256:HzPifyVAJG0OGEi+Uw1ceVb7C44jrOoIWMIHlzc8Z5M"   # as in publish-package.yml
@@ -33,60 +51,154 @@ function Run([string]$What) {
     cmd /c $What
     if ($LASTEXITCODE -ne 0) { Fail "this step failed: $What" }
 }
+function WriteAscii([string]$Path, [string]$Text) {
+    [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding $false))
+}
 
+# Reads a release-signers file and returns its one checked line:
+#   release@siaara namespaces="siaara-release" <key type> <key> [comment]   (as check_signers.sh reads it)
+# The key must have the pinned fingerprint. $TempDir receives signer.pub for ssh-keygen -lf.
+function Read-Signers([string]$Path, [string]$TempDir) {
+    # Exactly one signer line, comments and blank lines aside, as check_signers.sh requires.
+    $lines = @(Get-Content -LiteralPath $Path | Where-Object { $_ -notmatch '^\s*(#|$)' })
+    if ($lines.Count -ne 1) { Fail "$Path must hold exactly one signer line (it has $($lines.Count))" }
+    $parts = $lines[0].Trim() -split '\s+'
+    if ($parts.Count -lt 4 -or $parts[0] -ne 'release@siaara' -or $parts[1] -ne 'namespaces="siaara-release"') {
+        Fail "$Path is not 'release@siaara namespaces=""siaara-release"" <type> <key>'"
+    }
+    $pub = Join-Path $TempDir "signer.pub"
+    WriteAscii $pub ($parts[2] + " " + $parts[3] + "`n")
+    $fp = (ssh-keygen -lf $pub) -split '\s+'
+    if ($LASTEXITCODE -ne 0) { Fail "ssh-keygen cannot read the key in $Path" }
+    if ($fp[1] -ne $Fingerprint) { Fail "$Path holds key $($fp[1]), not the pinned $Fingerprint" }
+    return ("release@siaara namespaces=""siaara-release"" " + $parts[2] + " " + $parts[3])
+}
+
+if (-not (Get-Command "ssh-keygen" -ErrorAction SilentlyContinue)) { Fail "ssh-keygen is not installed or not on PATH" }
+
+if ($CheckSignersFile) {
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("siaara-signers-" + [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try { $line = Read-Signers $CheckSignersFile $tmp } finally { Remove-Item -LiteralPath $tmp -Recurse -Force }
+    Write-Host "OK: $CheckSignersFile has one release@siaara line with the pinned key $Fingerprint"
+    exit 0
+}
+
+if (-not $Tag) { Fail "give the release tag: -Tag vX.Y.Z (or -Tag vX.Y.Z-rc.N)" }
 if ($Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$') { Fail "'$Tag' is not a release tag (vX.Y.Z or vX.Y.Z-rc.N)" }
 $Label = $Tag.Substring(1)
-foreach ($tool in "gh", "ssh-keygen") {
-    if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { Fail "$tool is not installed or not on PATH" }
-}
+if (-not (Get-Command "gh" -ErrorAction SilentlyContinue)) { Fail "gh is not installed or not on PATH" }
 if (-not (Test-Path -LiteralPath $Key)) { Fail "the release key is not at $Key" }
 
+function Test-Draft {
+    $isDraft = (gh release view $Tag --repo $Repo --json isDraft --jq .isDraft)
+    if ($LASTEXITCODE -ne 0) { Fail "there is no release $Tag in $Repo" }
+    if ($isDraft -ne "true") { Fail "$Tag is already published: sign a draft only" }
+}
+
 Write-Host "1. Is $Tag still a draft?"
-$isDraft = (gh release view $Tag --repo $Repo --json isDraft --jq .isDraft)
-if ($LASTEXITCODE -ne 0) { Fail "there is no release $Tag in $Repo" }
-if ($isDraft -ne "true") { Fail "$Tag is already published: sign a draft only" }
+Test-Draft
 
 $dir = Join-Path $WorkDir $Label
 if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
 New-Item -ItemType Directory -Path $dir | Out-Null
 $pkg = Join-Path $dir "Siaara.$Label.nupkg"
 $sums = Join-Path $dir "SHA256SUMS"
-$signers = Join-Path $dir "release-signers"
+$signersMain = Join-Path $dir "release-signers.main"
+$signers = Join-Path $dir "release-signer"
 
-Write-Host "2. Downloading the package and SHA256SUMS into $dir"
-Run "gh release download $Tag --repo $Repo --dir `"$dir`" --pattern Siaara.$Label.nupkg --pattern SHA256SUMS"
-$listed = Select-String -LiteralPath $sums -SimpleMatch " Siaara.$Label.nupkg"
-if (-not $listed) { Fail "SHA256SUMS does not list Siaara.$Label.nupkg" }
-$want = ($listed.Line -split '\s+')[0].ToLower()
-$have = (Get-FileHash -Algorithm SHA256 -LiteralPath $pkg).Hash.ToLower()
-if ($want -ne $have) { Fail "the downloaded package does not match SHA256SUMS" }
+Write-Host "2. The signer key: .github/release-signers on main, pinned fingerprint"
+Run "gh api `"repos/$Repo/contents/.github/release-signers?ref=main`" -H `"Accept: application/vnd.github.raw`" > `"$signersMain`""
+$signerLine = Read-Signers $signersMain $dir
+WriteAscii $signers ($signerLine + "`n")   # step 7 verifies against this one checked line only (R-257)
 
-Write-Host "3. Signing (ssh-keygen asks for the key's passphrase for each file)"
+Write-Host "3. Downloading SHA256SUMS and every file it lists into $dir"
+Run "gh release download $Tag --repo $Repo --dir `"$dir`" --pattern SHA256SUMS"
+$entries = @()
+foreach ($l in (Get-Content -LiteralPath $sums)) {
+    if ($l -eq "") { continue }
+    if ($l -notmatch '^([0-9a-fA-F]{64}) [ *]([A-Za-z0-9][A-Za-z0-9._+-]*)$' -or $Matches[2] -match '\.\.') {
+        Fail "SHA256SUMS has a line that is not '<sha256>  <file name>': $l"
+    }
+    $entries += [pscustomobject]@{ Hash = $Matches[1].ToLower(); Name = $Matches[2] }
+}
+if ($entries.Count -eq 0) { Fail "SHA256SUMS lists no files" }
+if (@($entries | Where-Object { $_.Name -eq "Siaara.$Label.nupkg" }).Count -ne 1) { Fail "SHA256SUMS does not list Siaara.$Label.nupkg exactly once" }
+if (@($entries.Name | Sort-Object -Unique).Count -ne $entries.Count) { Fail "SHA256SUMS lists a file twice" }
+
+# The attestation bundle of each file: siaara-<label>-<platform>.sigstore.json covers the archive
+# and its SBOM; Siaara.<label>.nupkg.sigstore.json covers the package (release.yml).
+function Bundle-Name([string]$Name) {
+    if ($Name -like "*.nupkg") { return "$Name.sigstore.json" }
+    foreach ($ext in ".tar.gz", ".zip", ".spdx.json") {
+        if ($Name.EndsWith($ext)) { return $Name.Substring(0, $Name.Length - $ext.Length) + ".sigstore.json" }
+    }
+    return $null
+}
+$assets = @(gh release view $Tag --repo $Repo --json assets --jq ".assets[].name")
+if ($LASTEXITCODE -ne 0) { Fail "cannot list the assets of $Tag" }
+$bundles = @($entries | ForEach-Object { Bundle-Name $_.Name } | Where-Object { $_ -and ($assets -contains $_) } | Sort-Object -Unique)
+$patterns = (@($entries.Name) + $bundles | ForEach-Object { "--pattern `"$_`"" }) -join " "
+Run "gh release download $Tag --repo $Repo --dir `"$dir`" $patterns"
+foreach ($e in $entries) {
+    $p = Join-Path $dir $e.Name
+    if (-not (Test-Path -LiteralPath $p)) { Fail "$($e.Name) is listed in SHA256SUMS but is not attached to $Tag" }
+    $have = (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLower()
+    if ($have -ne $e.Hash) { Fail "$($e.Name) does not match SHA256SUMS" }
+}
+Write-Host "   all $($entries.Count) files match SHA256SUMS"
+
+Write-Host "4. Build provenance of every archive, SBOM and the package (release.yml at $Tag)"
+$common = "--repo $Repo --signer-workflow $Repo/.github/workflows/release.yml --source-ref refs/tags/$Tag --deny-self-hosted-runners"
+$unchecked = @()
+foreach ($e in $entries) {
+    $b = Bundle-Name $e.Name
+    if (-not $b) { continue }
+    $p = Join-Path $dir $e.Name
+    if ($bundles -contains $b) {
+        Run "gh attestation verify `"$p`" --bundle `"$(Join-Path $dir $b)`" $common > NUL"
+        Write-Host "   $($e.Name): attestation verified (bundle $b)"
+        continue
+    }
+    cmd /c "gh attestation verify `"$p`" $common > NUL 2>&1"
+    if ($LASTEXITCODE -eq 0) { Write-Host "   $($e.Name): attestation verified (stored on GitHub)"; continue }
+    $unchecked += $e.Name
+}
+if ($unchecked.Count -gt 0) {
+    Write-Host "   No attestation could be checked for:" -ForegroundColor Yellow
+    $unchecked | ForEach-Object { Write-Host "     $_" -ForegroundColor Yellow }
+    if (-not $NoAttestationOk) { Fail "files without a checked attestation (run again with -NoAttestationOk only if you know why they have none)" }
+}
+
+Write-Host "5. What you are about to sign"
+$commit = (gh api "repos/$Repo/commits/$Tag" --jq .sha)
+if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { Fail "cannot read the commit of $Tag" }
+Write-Host "   Release: $Repo $Tag (draft)"
+Write-Host "   Commit:  $commit"
+Write-Host "   Signer:  release@siaara $Fingerprint"
+foreach ($e in $entries) { Write-Host ("   {0}  {1}" -f $e.Hash, $e.Name) }
+Write-Host ("   {0}  SHA256SUMS" -f (Get-FileHash -Algorithm SHA256 -LiteralPath $sums).Hash.ToLower())
+$typed = Read-Host "Type the tag ($Tag) to sign these files, anything else stops"
+if ($typed -cne $Tag) { Fail "not confirmed: nothing was signed" }
+
+Write-Host "6. Signing (ssh-keygen asks for the key's passphrase for each file)"
 foreach ($f in $pkg, $sums) {
     Remove-Item -LiteralPath "$f.sig" -ErrorAction SilentlyContinue
     ssh-keygen -Y sign -f $Key -n siaara-release $f
     if ($LASTEXITCODE -ne 0) { Fail "signing $f failed" }
 }
 
-Write-Host "4. Checking both signatures against .github/release-signers of $Tag (pinned key)"
-Run "gh api `"repos/$Repo/contents/.github/release-signers?ref=$Tag`" -H `"Accept: application/vnd.github.raw`" > `"$signers`""
-$line = Get-Content -LiteralPath $signers | Where-Object { $_ -match '^release@siaara\s' } | Select-Object -First 1
-if (-not $line) { Fail ".github/release-signers of $Tag has no release@siaara line" }
-$pub = Join-Path $dir "signer.pub"
-# The line is: release@siaara namespaces="siaara-release" <key type> <key> [comment] (as check_signers.sh reads it)
-$parts = $line.Trim() -split '\s+'
-if ($parts.Count -lt 4 -or $parts[0] -ne 'release@siaara' -or $parts[1] -ne 'namespaces="siaara-release"') {
-    Fail ".github/release-signers of $Tag is not 'release@siaara namespaces=""siaara-release"" <type> <key>'"
-}
-[System.IO.File]::WriteAllText($pub, ($parts[2] + " " + $parts[3] + "`n"), (New-Object System.Text.UTF8Encoding $false))
-$fp = (ssh-keygen -lf $pub) -split '\s+'
-if ($fp[1] -ne $Fingerprint) { Fail "release-signers holds key $($fp[1]), not the pinned $Fingerprint" }
+Write-Host "7. Checking both signatures against the checked signer line"
 foreach ($f in $pkg, $sums) {
     Run "ssh-keygen -Y verify -f `"$signers`" -I release@siaara -n siaara-release -s `"$f.sig`" < `"$f`""
 }
 
-Write-Host "5. Attaching the two signatures to the draft"
-Run "gh release upload $Tag `"$pkg.sig`" `"$sums.sig`" --repo $Repo --clobber"
+Write-Host "8. Attaching the two signatures to the draft"
+Test-Draft
+$assets = @(gh release view $Tag --repo $Repo --json assets --jq ".assets[].name")
+$clobber = ""
+if (($assets -contains "Siaara.$Label.nupkg.sig") -or ($assets -contains "SHA256SUMS.sig")) { $clobber = " --clobber" }
+Run "gh release upload $Tag `"$pkg.sig`" `"$sums.sig`" --repo $Repo$clobber"
 
 Write-Host ""
 Write-Host "Done: $Tag carries Siaara.$Label.nupkg.sig and SHA256SUMS.sig, both verified." -ForegroundColor Green

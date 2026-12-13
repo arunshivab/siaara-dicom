@@ -4,7 +4,10 @@ name: verify-release
 # Publish button, so this checks afterwards that the owner signed it (Arun, 3 Dec 2026):
 #   - Siaara.<label>.nupkg.sig and SHA256SUMS.sig are attached and verify against
 #     .github/release-signers as it is on origin/main, whose key has the pinned fingerprint;
-#   - every file SHA256SUMS lists (archives, SBOMs, the package) matches it.
+#   - every file SHA256SUMS lists (archives, SBOMs, the package) matches it;
+#   - the build provenance attestation of each of those files verifies (signer workflow release.yml,
+#     source ref the tag, self-hosted runners refused) when it can be checked: from its bundle, or
+#     from GitHub while the repository is public (R-255).
 # If anything is missing or wrong, the run fails and a warning line is added at the top of the
 # release notes, so nobody takes the release for a signed one. Nothing else is changed.
 # Manual run:
@@ -23,12 +26,18 @@ on:
 permissions:
   contents: read
 
+# R-254: one run per tag at a time, none cancelled.
+concurrency:
+  group: verify-release-${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
 jobs:
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write      # read the release; add the warning line to its notes on failure
+      attestations: read   # gh attestation verify
     env:
       RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
     steps:
@@ -53,6 +62,7 @@ jobs:
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
           mkdir dist
           problems=()
@@ -75,6 +85,28 @@ jobs:
           if [ ! -f dist/SHA256SUMS ] || ! (cd dist && sha256sum -c SHA256SUMS); then
             problems+=("a file does not match SHA256SUMS")
           fi
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern '*.sigstore.json' 2>/dev/null || true
+          common=(--repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-ref "refs/tags/$RELEASE_TAG" --deny-self-hosted-runners)
+          if [ -f dist/SHA256SUMS ]; then
+            while read -r _ f; do
+              f=${f#\*}
+              case "$f" in
+                *.nupkg) b="$f.sigstore.json" ;;
+                *.tar.gz) b="${f%.tar.gz}.sigstore.json" ;;
+                *.zip) b="${f%.zip}.sigstore.json" ;;
+                *.spdx.json) b="${f%.spdx.json}.sigstore.json" ;;
+                *) continue ;;
+              esac
+              [ -f "dist/$f" ] || continue
+              if [ -f "dist/$b" ]; then
+                gh attestation verify "dist/$f" --bundle "dist/$b" "${common[@]}" > /dev/null || problems+=("the attestation of $f does not verify")
+              elif [ "$REPO_PRIVATE" != "true" ]; then
+                gh attestation verify "dist/$f" "${common[@]}" > /dev/null || problems+=("$f has no attestation that verifies")
+              else
+                echo "::warning::$f: no attestation bundle attached and the repository is private, so its attestation is not checked"
+              fi
+            done < dist/SHA256SUMS
+          fi
           if [ ${#problems[@]} -gt 0 ]; then
             printf '%s\n' "${problems[@]}" > problems.txt
             for p in "${problems[@]}"; do echo "::error::$RELEASE_TAG: $p"; done
@@ -82,10 +114,12 @@ jobs:
           fi
           echo "$RELEASE_TAG: both signatures verify and every file matches SHA256SUMS"
       - name: On failure, a warning line at the top of the release notes
-        if: failure() && steps.check.outcome == 'failure'
+        # R-255: any failure of the job leaves the warning, not only a failed check step.
+        if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          [ -s problems.txt ] || echo "the check did not run to the end" > problems.txt
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > notes.md
           {
             echo "> **Warning: this release is not verified as signed by its owner** ($(paste -sd ';' problems.txt | sed 's/;/; /g')). Do not use it until this line is gone; see docs/RELEASING.md, \"Verifying a release\"."

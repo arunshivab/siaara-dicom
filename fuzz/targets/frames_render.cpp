@@ -21,6 +21,11 @@ SIAARA_FUZZ_TARGET(frames_render) {
     fo.memory_budget = 32u << 20;
     fo.threads = 1;
     fo.lenient = (sel & 0x80u) == 0;
+    // R-259: 64 scans per frame, as the attachment preview uses and siaara.h recommends for
+    // untrusted input. With the default of 1000, a legal progressive JPEG of many scans can take
+    // longer than the hang limit (proposed after the shard-3 timeouts of the nightly fuzz); the
+    // scan limit itself is what is tested here, not how long 1000 passes take.
+    fo.max_scans = 64;
     auto fr = image::FrameReader::open(f->dataset, f->transfer_syntax, fo);
     if (fr) {
         const std::uint32_t n = fr->frame_count();

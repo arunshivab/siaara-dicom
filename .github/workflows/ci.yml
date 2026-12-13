@@ -56,17 +56,37 @@ jobs:
           build/tests/siaara_tests tls/
       - name: GPU tests on Mesa lavapipe (software Vulkan driver and spirv-val, test-only oracles)
         if: matrix.name == 'linux-x64-gcc-asan'
-        # LeakSanitizer suppressions for THIS step only (approved 16 Nov 2026): Mesa's lavapipe
-        # driver sometimes leaks inside vkEnumeratePhysicalDevices (stacks through libvulkan.so.1
-        # into the unloaded driver, an "unknown module"; seen once on 6578573, not on ce0849d with
-        # the same Mesa 25.2.8). Only allocations with the loader or the driver on their stack are
-        # suppressed (tests/sanitizers/lsan-vulkan-driver.supp); a leak of the toolkit's own code
-        # still fails the step, and every other step runs without suppressions.
+        # LeakSanitizer suppressions for THIS step only (approved 16 Nov 2026, narrowed by R-256 on
+        # 13 Dec): Mesa's lavapipe driver sometimes leaks inside vkEnumeratePhysicalDevices (seen
+        # once on 6578573, not on ce0849d with the same Mesa 25.2.8). Only allocations with the
+        # driver itself on their stack are suppressed (tests/sanitizers/lsan-vulkan-driver.supp);
+        # the loader keeps the driver loaded so its frames are named. A leak of the toolkit's own
+        # code, also one reached through the loader, still fails the step (proved below), and every
+        # other step runs without suppressions.
         env:
           LSAN_OPTIONS: suppressions=${{ github.workspace }}/tests/sanitizers/lsan-vulkan-driver.supp:print_suppressions=1
+          VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING: "1"
         run: |
-          sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers spirv-tools
+          sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers spirv-tools libvulkan-dev
           build/tests/siaara_tests gpu/
+      - name: The Vulkan suppression does not hide a leak reached through the loader (R-256)
+        if: matrix.name == 'linux-x64-gcc-asan'
+        env:
+          LSAN_OPTIONS: suppressions=${{ github.workspace }}/tests/sanitizers/lsan-vulkan-driver.supp:print_suppressions=1
+          VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING: "1"
+        run: |
+          gcc -fsanitize=address -g -O0 tests/sanitizers/leak_through_loader.c -o "$RUNNER_TEMP/leak_through_loader" -ldl
+          set +e
+          "$RUNNER_TEMP/leak_through_loader" > "$RUNNER_TEMP/leak.log" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/leak.log"
+          if [ "$rc" = 0 ] || [ "$rc" = 2 ] || ! grep -q "ERROR: LeakSanitizer" "$RUNNER_TEMP/leak.log"; then
+            echo "::error::a leak made inside a loader callback was not reported (exit $rc): the suppression is too wide"
+            exit 1
+          fi
+          grep -q "libvulkan.so" "$RUNNER_TEMP/leak.log" || { echo "::error::the leak's stack does not pass through the loader, so this proves nothing"; exit 1; }
+          echo "the leak through the loader was reported, as it must be"
 
   pydicom-crosscheck:
     runs-on: ubuntu-24.04
@@ -114,6 +134,25 @@ jobs:
         run: |
           if git log -50 --format=%B | grep -Ei '^(Co-Authored-By|Claude-Session):|Generated with'; then
             echo "Commit messages must not contain attribution lines"; exit 1; fi
+
+  release-signers:
+    # R-258: the signing script's own reading of .github/release-signers runs on the committed file,
+    # so a change to either cannot break the owner's signing step unnoticed. The bash reader used by
+    # publish-package and verify-release is run on the same file.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: sign-release.ps1 reads the committed signer line and finds the pinned key
+        shell: pwsh
+        run: ./tools/release/sign-release.ps1 -CheckSignersFile .github/release-signers
+      - name: check_signers.sh agrees
+        run: |
+          fp=$(grep -oE 'SHA256:[A-Za-z0-9+/]{43}' .github/workflows/publish-package.yml | head -1)
+          test -n "$fp"
+          for f in .github/workflows/verify-release.yml tools/release/sign-release.ps1; do
+            grep -qF "$fp" "$f" || { echo "::error::$f does not pin $fp"; exit 1; }
+          done
+          bash tools/release/check_signers.sh .github/release-signers "$fp"
 
   tls-interop:
     runs-on: ubuntu-24.04

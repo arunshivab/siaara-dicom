@@ -35,6 +35,11 @@ on:
 permissions:
   contents: read
 
+# R-254: one run per tag at a time, none cancelled.
+concurrency:
+  group: publish-package-${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
 env:
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
   DOTNET_NOLOGO: "1"
@@ -140,6 +145,15 @@ jobs:
           else
             echo "::warning::no attestation bundle attached and the repository is private: the attestation is not checked (the owner's SSH signature was)"
           fi
+      - name: No feed while the repository is public (R-248; Arun, 18 Nov and 13 Dec 2026)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          vis=$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)
+          if [ "$vis" != "private" ]; then
+            echo "::error::the repository is $vis: the package is pushed to the feed only while the repository is private, nothing is pushed"
+            exit 1
+          fi
       - name: Push to the feed
         env:
           NUGET_TOKEN: ${{ github.token }}
@@ -158,3 +172,14 @@ jobs:
             fi
             exit "$rc"
           fi
+      - name: The package on the feed is private (R-248)
+        # Fails loudly so the owner makes it private by hand at once (docs/RELEASING.md, "The package feed").
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          vis=$(gh api "/users/${GITHUB_REPOSITORY_OWNER}/packages/nuget/Siaara" --jq .visibility) || vis="unknown (the API call failed)"
+          if [ "$vis" != "private" ]; then
+            echo "::error::Siaara $SIAARA_VERSION was pushed but the package on the feed is $vis, not private: make it private now (docs/RELEASING.md, \"The package feed\")"
+            exit 1
+          fi
+          echo "the package on the feed is private"

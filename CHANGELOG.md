@@ -63,10 +63,17 @@ C ABI version 1 (`SIAARA_ABI_VERSION`).
   vendor conformance statements (Siemens, GE, Philips, Canon/Toshiba, Varian, Elekta).
 - Access by tag, keyword, path and named module; DICOM JSON and XML. A Person Name value that
   has no PS3.18 / PS3.19 form (a fourth component group; in XML also a sixth component) is
-  written as vr UN with its exact bytes (InlineBinary), and SIAARA's readers give a UN value of
-  a standard tag with a single dictionary VR that VR back (bytes unchanged); strict writing
-  refuses such a value instead (`SIAARA_JSON_STRICT_PERSON_NAME`,
-  `DicomJsonOptions.StrictPersonName`).
+  written as vr UN with its exact bytes (InlineBinary): the raw bytes in the data set's own
+  character set, not UTF-8. SIAARA's readers give a UN value of a standard tag with a single
+  dictionary VR that VR back only when every byte is printable ASCII (and, for a fixed-width VR,
+  the length is a whole number of values); anything else stays UN with its bytes, as do groups
+  0000 and 0002 and every group-length tag. The bytes are kept as they are, apart from the
+  standard padding to an even length. Strict writing refuses such a value instead and names its
+  tag in the message (`SIAARA_JSON_STRICT_PERSON_NAME`, `DicomJsonOptions.StrictPersonName`).
+  JSON and XML text is decoded from the Specific Character Set (ISO 2022 escapes included)
+  before it is split into values, Person Name groups and components. A fixed-width value whose
+  length is not a whole number of values (a 3-byte US) is read back as UN with its bytes,
+  never cut or refused.
 - Validation against the IOD of the SOP class, and a repair function with a report.
 - All Specific Character Sets of the standard, ISO 2022 code extensions included.
 

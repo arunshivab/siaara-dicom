@@ -298,9 +298,13 @@ rehearsal; never reuse a number. `tools/release/version.py --check-tag` accepts 
    `--source-ref refs/tags/<tag>` and `--deny-self-hosted-runners`. A bundle that is attached but
    does not verify fails the job. On a private repository without a bundle it is skipped with a
    warning (the owner's signature was checked in step 3);
-6. pushes it unchanged to `https://nuget.pkg.github.com/<owner>/index.json`. When the version is
+6. refuses to go on while the repository is not private (R-248; nothing is pushed);
+7. pushes it unchanged to `https://nuget.pkg.github.com/<owner>/index.json`. When the version is
    already on the feed (HTTP 409), the job fails with the error "already on the feed, a version
-   can't be replaced; delete it by hand first" (RL-11; below).
+   can't be replaced; delete it by hand first" (RL-11; below);
+8. reads the package's visibility on the feed and fails loudly unless it is `private` (R-248).
+
+One run per tag at a time (a concurrency group: a second run waits, none is cancelled).
 
 Nothing reaches the feed before the draft was reviewed and published. It can also be run by hand
 for an existing, published release (`workflow_dispatch`, input `tag`), for example
@@ -320,8 +324,10 @@ candidate goes to the feed only this way).
     repository is public. **In practice it was not:** `Siaara 0.1.0-rc.1`, pushed on 18 Nov 2026
     while the repository was public, came out **public** (`gh api /user/packages/nuget/Siaara`
     gave `"visibility": "public"`). Arun had it deleted the same night. Until the repository is
-    private, do not run `publish-package` (decision of 18 Nov 2026); afterwards, check the
-    visibility right after the first push.
+    private, do not run `publish-package` (decision of 18 Nov 2026). Since 13 Dec 2026 (R-248)
+    the workflow enforces it: it refuses to push while the repository is not private, and after
+    a push it fails loudly unless the package on the feed reads `private` (make it private by
+    hand at once if it does not).
   - Reading a private package needs an account with read access to it and a personal access
     token (classic) with `read:packages`. Installing needs a token even for public packages.
   - Visibility is changed only by hand (Package settings, "Danger Zone", "Change visibility").
@@ -389,17 +395,51 @@ not look at it.
 
 ### Signing a release (owner, each release; Windows PowerShell)
 
-When the release workflow has made the draft, in a clone of the repository (any folder holding
-`tools\release\sign-release.ps1`; the GitHub CLI signed in):
+The script needs no clone: it reads everything it checks from GitHub with `gh` (signed in). It is
+fetched from `main` into its own folder each time, so the copy that runs is the reviewed one.
 
-    powershell -ExecutionPolicy Bypass -File tools\release\sign-release.ps1 -Tag vX.Y.Z
+**Which tag.** The tag of the draft the release workflow made: the "Draft" entry on
+https://github.com/arunshivab/siaara-dicom/releases, or the line marked `Draft` in
+`gh release list -R arunshivab/siaara-dicom`. Below it is `v0.1.0`; use the draft's own tag.
 
-It checks that the release is still a draft, downloads the package and `SHA256SUMS` into
-`C:\Users\aruns\siaara-release-sign\X.Y.Z`, checks the package against `SHA256SUMS`, signs
-both (ssh-keygen asks for the passphrase once per file), verifies both signatures against
-`.github/release-signers` of the tag and the pinned fingerprint, and attaches the two `.sig` files
-to the draft. Then publish the draft on the releases page. A re-run of the release workflow
-removes the `.sig` files from the draft (they belong to the earlier files): sign again.
+**Step 1.** Get the script (PowerShell, one block):
+
+    New-Item -ItemType Directory -Force -Path C:\Users\aruns\siaara-release-sign | Out-Null
+    cd C:\Users\aruns\siaara-release-sign
+    cmd /c "gh api repos/arunshivab/siaara-dicom/contents/tools/release/sign-release.ps1?ref=main -H ""Accept: application/vnd.github.raw"" > sign-release.ps1"
+
+**Step 2.** Start it:
+
+    powershell -ExecutionPolicy Bypass -File C:\Users\aruns\siaara-release-sign\sign-release.ps1 -Tag v0.1.0
+
+Before anything is signed it:
+1. checks that the release is still a draft;
+2. reads `.github/release-signers` **from `main`** (as the workflows do), checks its one line and
+   the pinned fingerprint, and keeps only that checked line for the verification;
+3. downloads `SHA256SUMS`, **every file it lists** (archives, SBOMs, the package) and the
+   attestation bundles into `C:\Users\aruns\siaara-release-sign\0.1.0`, and checks every hash;
+4. checks the build provenance attestation of every archive, SBOM and the package (signer workflow
+   `release.yml`, source ref the tag, self-hosted runners refused). A file whose attestation
+   cannot be checked at all (private repository without GitHub Enterprise Cloud) stops the
+   script unless you add `-NoAttestationOk`; such files are listed first. An attestation that
+   exists but does not verify always stops it;
+5. shows the tag, its commit, the signer and every hash.
+
+**Step 3.** Read what step 2 shows. If it is the release you mean, type the tag (`v0.1.0`) and press
+Enter. Anything else stops the script with nothing signed.
+
+**Step 4.** ssh-keygen asks for the key's passphrase for `Siaara.0.1.0.nupkg`. Type it.
+
+**Step 5.** ssh-keygen asks for it again for `SHA256SUMS`. Type it.
+
+The script then verifies both signatures against the checked line, checks once more that the
+release is still a draft, and attaches the two `.sig` files (replacing older ones only if there
+are any). Then publish the draft on the releases page. A re-run of the release workflow removes
+the `.sig` files from the draft (they belong to the earlier files): sign again.
+
+The CI job `release-signers` runs the script's own reading of `.github/release-signers`
+(`-CheckSignersFile`) on every push, so a change to the file or the script cannot break this
+step unnoticed.
 
 After publishing, `verify-release.yml` checks both signatures and every file against
 `SHA256SUMS`. GitHub cannot stop the Publish button, so a release published unsigned (or with a
