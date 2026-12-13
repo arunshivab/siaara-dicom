@@ -89,7 +89,7 @@ SCP accepts that and the negotiated UID.
 | WADO-RS: retrieve metadata | Yes | Yes |
 | WADO-RS: retrieve frames | Yes | Yes |
 | WADO-RS: retrieve bulk data | via the BulkDataURI of the metadata | Yes |
-| WADO-RS: retrieve **rendered** resources (`/rendered`, thumbnails) | No | **No** (answered 406) |
+| WADO-RS: retrieve **rendered** resources (`/rendered`, thumbnails) | No | **No** (`/rendered` answered 406; `/thumbnail` has no route, answered 404) |
 | WADO-URI | Yes | Yes, `contentType=application/dicom` only |
 | STOW-RS: store instances | Yes (`application/dicom` parts) | Yes (`multipart/related; type="application/dicom"` only) |
 | UPS-RS (worklist service) | No | **No** |
@@ -491,7 +491,10 @@ Secure transport: section 8.
 ### 4.4 Configuration
 
 All configuration is given by the product in code (structures of the C API, option records of
-the C# API); the toolkit reads no configuration file, registry key or environment variable.
+the C# API); the toolkit reads no configuration file or registry key. It reads one environment
+variable: `SIAARA_VULKAN_ON_APPLE=1` lets the optional GPU code use a MoltenVK Vulkan loader on
+macOS (from the Vulkan SDK or Homebrew install folders only); without it no Vulkan loader is
+opened on macOS. Nothing else is read from the environment.
 
 - Local AE title and port: `siaara_scp_options.ae_title`, `port` (0: an ephemeral port).
   Default AE titles are in the table of 4.2.1. PS3.15 reserves port 2762 for DICOM over TLS and

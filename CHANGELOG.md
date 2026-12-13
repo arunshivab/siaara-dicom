@@ -123,7 +123,7 @@ Stated plainly, so that nobody finds them by surprise.
   is read, stored, sent and written untouched, but it cannot be decoded, displayed or encoded.
   JPIP and SMPTE ST 2110 referenced pixel data is not fetched.
 - **DICOMweb**: rendered resources (`/rendered`, thumbnails) are not supported (the server
-  answers 406); UPS-RS is not supported; STOW-RS takes `application/dicom` parts only (no
+  answers 406 for `/rendered`; `/thumbnail` has no route and answers 404); UPS-RS is not supported; STOW-RS takes `application/dicom` parts only (no
   metadata + bulk data form).
 - **Print Management is not in the C API or the C# bindings.** (The C++ core has a Print SCU;
   it is not part of the installed interface. There is no Print SCP.)
