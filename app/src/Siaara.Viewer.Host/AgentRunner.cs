@@ -200,7 +200,20 @@ internal static class AgentRunner
 
     private static AgentIpcServer StartIpc(string endpoint, AgentAccess access, IAgentRequestHandler handler, AuditLog audit)
     {
-        AgentIpcServer ipc = OperatingSystem.IsWindows() ? AgentIpcServer.StartPipe(endpoint, access, handler) : AgentIpcServer.StartUnix(endpoint, access, handler);
+        AgentIpcServer ipc;
+        if (OperatingSystem.IsWindows())
+        {
+            ipc = AgentIpcServer.StartPipe(endpoint, access, handler);
+        }
+        else if (OperatingSystem.IsMacOS() && access.Mode == AgentMode.Service && LaunchdSockets.Activate() is { } launchd)
+        {
+            // Q47: launchd made the socket (path, mode 0660, group siaara-agent) from the daemon's plist.
+            ipc = AgentIpcServer.ServeUnix(launchd, LaunchdSockets.Path, access, handler);
+        }
+        else
+        {
+            ipc = AgentIpcServer.StartUnix(endpoint, access, handler);
+        }
         ipc.Refused += (_, e) => audit.Alert("ipc-" + e.Refusal.Kind, e.Refusal.Caller is null ? null
             : new Dictionary<string, string> { ["user"] = e.Refusal.Caller.AuditName });
         return ipc;

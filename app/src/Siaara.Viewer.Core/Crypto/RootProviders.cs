@@ -229,3 +229,57 @@ public sealed class PassphraseProvider : IKeyProvider, IDisposable
         }
     }
 }
+
+/// <summary>
+/// A root provider over a key held in memory (the installer: the key systemd will hand to the service as an encrypted
+/// credential is made here, wraps the KEK, and is then given to <c>systemd-creds encrypt</c>; it is never written in plain).
+/// </summary>
+public sealed class MemoryKeyProvider : IKeyProvider, IDisposable
+{
+    private readonly byte[] _key;
+
+    /// <summary>A provider over a key.</summary>
+    /// <param name="keyId">The key id recorded in the ring (the provider that will hold the key later).</param>
+    /// <param name="key">The 32-byte key (copied).</param>
+    public MemoryKeyProvider(string keyId, ReadOnlySpan<byte> key)
+    {
+        if (key.Length != KeyWrap.KeyBytes)
+        {
+            throw new ArgumentException("Root keys are 32 bytes.", nameof(key));
+        }
+        KeyId = keyId;
+        _key = key.ToArray();
+    }
+
+    /// <inheritdoc/>
+    public string KeyId { get; }
+
+    /// <inheritdoc/>
+    public bool IsAvailable => true;
+
+    /// <inheritdoc/>
+    public ReadOnlyMemory<byte> PublicWrapKey => ReadOnlyMemory<byte>.Empty;
+
+    /// <inheritdoc/>
+    public byte[] Wrap(ReadOnlySpan<byte> key, ReadOnlySpan<byte> context) => KeyWrap.Seal(_key, key, context);
+
+    /// <inheritdoc/>
+    public byte[] Unwrap(ReadOnlySpan<byte> wrapped, ReadOnlySpan<byte> context) => KeyWrap.Open(_key, wrapped, context);
+
+    /// <inheritdoc/>
+    public byte[] Rewrap(ReadOnlySpan<byte> wrapped, ReadOnlySpan<byte> context)
+    {
+        byte[] k = Unwrap(wrapped, context);
+        try
+        {
+            return Wrap(k, context);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(k);
+        }
+    }
+
+    /// <inheritdoc/>
+    public void Dispose() => CryptographicOperations.ZeroMemory(_key);
+}

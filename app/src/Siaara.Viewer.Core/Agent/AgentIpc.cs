@@ -2,6 +2,7 @@
 
 using System.IO.Pipes;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -45,7 +46,7 @@ public static class AgentProtocol
 
     /// <summary>The service-mode socket path (Linux /run/siaara/agent.sock, macOS /var/run/siaara/agent.sock).</summary>
     /// <returns>The path.</returns>
-    public static string ServiceSocketPath() => OperatingSystem.IsMacOS() ? "/var/run/siaara/agent.sock" : "/run/siaara/agent.sock";
+    public static string ServiceSocketPath() => OperatingSystem.IsMacOS() ? LaunchdSockets.Path : "/run/siaara/agent.sock";
 
     /// <summary>
     /// The endpoint of an agent: the service's socket or pipe, or the per-user agent's (the user's runtime folder, or the
@@ -175,7 +176,7 @@ public sealed class AgentIpcServer : IAsyncDisposable
     public event EventHandler<AgentRefusalEventArgs>? Refused;
 
     /// <summary>Where it listens (socket path or pipe name).</summary>
-    public string Endpoint => _socketPath ?? @"\\.\pipe\" + _pipeName;
+    public string Endpoint => _socketPath ?? _launchdPath ?? @"\\.\pipe\" + _pipeName;
 
     /// <summary>
     /// Listens on a unix socket. A stale socket file (no agent behind it) is replaced; a live one means another agent
@@ -234,6 +235,28 @@ public sealed class AgentIpcServer : IAsyncDisposable
         server._loop = server.AcceptUnixAsync();
         return server;
     }
+
+    /// <summary>
+    /// Serves a unix socket that is already listening (macOS: the one launchd created for the daemon, see
+    /// <see cref="LaunchdSockets"/>). The socket's path, mode and group were set by launchd.
+    /// </summary>
+    /// <param name="listening">The listening socket.</param>
+    /// <param name="path">Its path (for <see cref="Endpoint"/>).</param>
+    /// <param name="access">Who may connect.</param>
+    /// <param name="handler">The agent.</param>
+    /// <returns>The running server.</returns>
+    [UnsupportedOSPlatform("windows")]
+    public static AgentIpcServer ServeUnix(Socket listening, string path, AgentAccess access, IAgentRequestHandler handler)
+    {
+        ArgumentNullException.ThrowIfNull(listening);
+        ArgumentNullException.ThrowIfNull(access);
+        ArgumentNullException.ThrowIfNull(handler);
+        var server = new AgentIpcServer(access, handler, listening, null, null) { _launchdPath = path };
+        server._loop = server.AcceptUnixAsync();
+        return server;
+    }
+
+    private string? _launchdPath;
 
     /// <summary>
     /// Listens on a named pipe. Service mode: the pipe's access list names the SIAARA role groups (those that exist), the
@@ -334,7 +357,7 @@ public sealed class AgentIpcServer : IAsyncDisposable
                     var stream = new NetworkStream(client, ownsSocket: true);
                     await using (stream.ConfigureAwait(false))
                     {
-                        await ServeAsync(stream, who).ConfigureAwait(false);
+                        await ServeAsync(stream, () => who).ConfigureAwait(false);
                     }
                 }
                 finally
@@ -366,18 +389,20 @@ public sealed class AgentIpcServer : IAsyncDisposable
             {
                 try
                 {
-                    CallerIdentity? who = null;
-                    try
+                    CallerIdentity? Identify()
                     {
-                        who = LocalAccounts.PipeClient(connected);
-                    }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
-                    {
-                        // Reported below as unidentified.
+                        try
+                        {
+                            return LocalAccounts.PipeClient(connected);
+                        }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+                        {
+                            return null; // refused as unidentified
+                        }
                     }
                     await using (connected.ConfigureAwait(false))
                     {
-                        await ServeAsync(connected, who).ConfigureAwait(false);
+                        await ServeAsync(connected, Identify).ConfigureAwait(false);
                     }
                 }
                 finally
@@ -394,23 +419,13 @@ public sealed class AgentIpcServer : IAsyncDisposable
         Refused?.Invoke(this, new AgentRefusalEventArgs(new AgentRefusal(who, kind)));
     }
 
-    private async Task ServeAsync(Stream stream, CallerIdentity? who)
+    // The caller is identified once its first bytes are in: Windows lets a pipe server read the client's token only
+    // after it has read from the pipe (ImpersonateNamedPipeClient).
+    private async Task ServeAsync(Stream stream, Func<CallerIdentity?> identify)
     {
-        if (who is null)
-        {
-            Refuse(null, "unidentified");
-            await WriteAsync(stream, AgentProtocol.Error("forbidden", "The caller could not be identified.")).ConfigureAwait(false);
-            return;
-        }
-        ViewerRole role = _access.RoleOf(who);
-        if (role == ViewerRole.None)
-        {
-            Refuse(who, _access.Mode == AgentMode.Service ? "not-a-siaara-user" : "other-user");
-            await WriteAsync(stream, AgentProtocol.Error("forbidden", _access.Mode == AgentMode.Service
-                ? "You are not in a SIAARA group on this computer. Ask an administrator to add you."
-                : "This SIAARA agent belongs to another user.")).ConfigureAwait(false);
-            return;
-        }
+        CallerIdentity? who = null;
+        ViewerRole role = ViewerRole.None;
+        bool identified = false;
         byte[] buffer = new byte[AgentProtocol.MaxMessageBytes + 1];
         int filled = 0;
         while (!_stop.IsCancellationRequested)
@@ -442,9 +457,29 @@ public sealed class AgentIpcServer : IAsyncDisposable
                     return;
                 }
                 filled += read;
+                if (!identified)
+                {
+                    identified = true;
+                    who = identify();
+                    if (who is null)
+                    {
+                        Refuse(null, "unidentified");
+                        await WriteAsync(stream, AgentProtocol.Error("forbidden", "The caller could not be identified.")).ConfigureAwait(false);
+                        return;
+                    }
+                    role = _access.RoleOf(who);
+                    if (role == ViewerRole.None)
+                    {
+                        Refuse(who, _access.Mode == AgentMode.Service ? "not-a-siaara-user" : "other-user");
+                        await WriteAsync(stream, AgentProtocol.Error("forbidden", _access.Mode == AgentMode.Service
+                            ? "You are not in a SIAARA group on this computer. Ask an administrator to add you."
+                            : "This SIAARA agent belongs to another user.")).ConfigureAwait(false);
+                        return;
+                    }
+                }
                 continue;
             }
-            JsonObject response = await AnswerAsync(buffer.AsSpan(0, newline).ToArray(), who, role).ConfigureAwait(false);
+            JsonObject response = await AnswerAsync(buffer.AsSpan(0, newline).ToArray(), who!, role).ConfigureAwait(false);
             Array.Copy(buffer, newline + 1, buffer, 0, filled - newline - 1);
             filled -= newline + 1;
             await WriteAsync(stream, response).ConfigureAwait(false);
@@ -539,6 +574,11 @@ public sealed class AgentIpcClient : IAsyncDisposable
     /// <param name="timeout">How long to wait.</param>
     /// <returns>The client.</returns>
     /// <exception cref="IOException">No agent answers (it is not running).</exception>
+    /// <summary>What a user who may not reach the agent is told (Linux, macOS: the socket group; Windows: the pipe's access list).</summary>
+    public static string NotAllowedMessage => "You may not use the SIAARA agent: you are not in "
+        + (OperatingSystem.IsWindows() ? "a SIAARA group" : "the \"" + RoleGroups.UnixSocketGroup + "\" group")
+        + ". Ask an administrator to add you, then sign out and in again.";
+
     public static async Task<AgentIpcClient> ConnectAsync(string endpoint, TimeSpan timeout)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
@@ -569,6 +609,11 @@ public sealed class AgentIpcClient : IAsyncDisposable
         try
         {
             await s.ConnectAsync(new UnixDomainSocketEndPoint(endpoint), cts.Token).ConfigureAwait(false);
+        }
+        catch (SocketException e) when (e.SocketErrorCode == SocketError.AccessDenied)
+        {
+            s.Dispose();
+            throw new UnauthorizedAccessException(NotAllowedMessage, e);
         }
         catch (Exception e) when (e is SocketException or OperationCanceledException)
         {
@@ -637,4 +682,47 @@ public sealed class AgentIpcClient : IAsyncDisposable
 
     /// <inheritdoc/>
     public ValueTask DisposeAsync() => _stream.DisposeAsync();
+}
+
+/// <summary>
+/// The sockets launchd creates for a daemon (macOS): the plist's <c>Sockets</c> entry makes the socket at boot, with its
+/// path, mode and group, so it survives reboots (macOS clears <c>/var/run</c>) and needs no root after start.
+/// <c>launch_activate_socket</c> (libSystem) hands the descriptors over.
+/// </summary>
+public static unsafe partial class LaunchdSockets
+{
+    /// <summary>The name of the agent's socket entry in the plist.</summary>
+    public const string Name = "Agent";
+
+    /// <summary>The path launchd creates the agent's socket at.</summary>
+    public const string Path = "/var/run/siaara-agent.sock";
+
+    [LibraryImport("/usr/lib/libSystem.dylib", StringMarshalling = StringMarshalling.Utf8)]
+    [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.SafeDirectories)]
+    private static partial int launch_activate_socket(string name, int** fds, nuint* count);
+
+    [LibraryImport("/usr/lib/libSystem.dylib")]
+    [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.SafeDirectories)]
+    private static partial void free(void* p);
+
+    /// <summary>The listening socket launchd made for this daemon, or null when it was not started by launchd with one.</summary>
+    /// <returns>The socket.</returns>
+    [SupportedOSPlatform("macos")]
+    public static Socket? Activate()
+    {
+        int** fds = stackalloc int*[1];
+        nuint* count = stackalloc nuint[1];
+        fds[0] = null;
+        count[0] = 0;
+        if (launch_activate_socket(Name, fds, count) != 0 || count[0] == 0 || fds[0] == null)
+        {
+            return null;
+        }
+        int fd = fds[0][0];
+        free(fds[0]);
+        // The handle is owned by the returned socket.
+#pragma warning disable CA2000
+        return new Socket(new SafeSocketHandle(fd, ownsHandle: true));
+#pragma warning restore CA2000
+    }
 }

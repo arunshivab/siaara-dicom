@@ -89,6 +89,7 @@ internal static class Program
     internal static async Task<LaunchResult> LaunchAsync(AppPaths paths, IReadOnlyList<string> endpoints, TimeSpan timeout)
     {
         _ = paths;
+        bool denied = false;
         foreach (string e in endpoints.Distinct(StringComparer.Ordinal))
         {
             AgentIpcClient c;
@@ -96,7 +97,12 @@ internal static class Program
             {
                 c = await AgentIpcClient.ConnectAsync(e, timeout).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TimeoutException)
+            catch (UnauthorizedAccessException)
+            {
+                denied = true;
+                continue;
+            }
+            catch (Exception ex) when (ex is IOException or TimeoutException)
             {
                 continue;
             }
@@ -119,6 +125,10 @@ internal static class Program
                     _ => new LaunchResult(1, message),
                 };
             }
+        }
+        if (denied)
+        {
+            return new LaunchResult(6, AgentIpcClient.NotAllowedMessage);
         }
         return new LaunchResult(5, "The SIAARA agent is not running, so no window can be opened. Ask an administrator to start it"
             + (OperatingSystem.IsWindows() ? " (sc start SiaaraAgent)."

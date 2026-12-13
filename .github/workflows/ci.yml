@@ -435,3 +435,50 @@ jobs:
         env:
           NUGET_PACKAGES: ${{ runner.temp }}/app-nuget-packages
         run: dotnet run --project app/tests/Siaara.Viewer.Tests -c Release --no-build -- --quick
+      - name: Publish the agent and the launcher (offline)
+        shell: bash
+        env:
+          NUGET_PACKAGES: ${{ runner.temp }}/app-nuget-packages
+          DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+        run: |
+          dotnet publish app/src/Siaara.Viewer.Host -c Release --no-restore -o "$RUNNER_TEMP/siaara-pub"
+          dotnet publish app/src/Siaara.Viewer.Launcher -c Release --no-restore -o "$RUNNER_TEMP/siaara-pub"
+      # Stage 5: install, status, refusal, restart, update, uninstall and reinstall as a real service on the runner.
+      # The service must run a .NET runtime only root can change (Q50), so the runner's runtime is copied to one.
+      - name: Install as a real service (Linux, systemd)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo mkdir -p /usr/lib/siaara-ci-dotnet
+          sudo cp -a "$DOTNET_ROOT"/. /usr/lib/siaara-ci-dotnet/
+          sudo chown -R root:root /usr/lib/siaara-ci-dotnet && sudo chmod -R go-w /usr/lib/siaara-ci-dotnet
+          sudo useradd -m siaara-outsider
+          sudo DOTNET_ROOT=/usr/lib/siaara-ci-dotnet python3 app/tools/install_check.py "$RUNNER_TEMP/siaara-pub" --user "$USER" --outsider siaara-outsider
+      - name: Agent log on failure (Linux)
+        if: failure() && runner.os == 'Linux'
+        run: sudo journalctl -u siaara-agent --no-pager | tail -200
+      - name: Install as a real service (macOS, launchd)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          sudo mkdir -p /opt/siaara-ci-dotnet
+          sudo cp -R "$DOTNET_ROOT"/ /opt/siaara-ci-dotnet/
+          sudo chown -R root:wheel /opt/siaara-ci-dotnet && sudo chmod -R go-w /opt/siaara-ci-dotnet
+          ls -ld / /usr /usr/local /opt
+          sudo DOTNET_ROOT=/opt/siaara-ci-dotnet python3 app/tools/install_check.py "$RUNNER_TEMP/siaara-pub" --user "$USER"
+      - name: Agent log on failure (macOS)
+        if: failure() && runner.os == 'macOS'
+        run: |
+          sudo launchctl print system/in.sthraas.siaara.agent || true
+          log show --last 15m --predicate 'process == "logger" OR process == "siaara-agent"' | tail -200 || true
+      - name: Install as a real service (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python app/tools/install_check.py "$env:RUNNER_TEMP\siaara-pub"
+      - name: Agent log on failure (Windows)
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          sc.exe qc SiaaraAgent
+          Get-WinEvent -LogName Application -MaxEvents 200 | Where-Object { $_.ProviderName -in 'SiaaraAgent','.NET Runtime','Application Error','Service Control Manager' } | Format-List TimeCreated,ProviderName,Message
+          Get-WinEvent -LogName System -MaxEvents 100 | Where-Object { $_.ProviderName -eq 'Service Control Manager' } | Format-List TimeCreated,Message

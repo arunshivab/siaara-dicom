@@ -25,7 +25,8 @@ namespace Siaara.Viewer.Host;
 /// siaara-agent rotate-key [--data-dir DIR] [--mode service|user]
 /// siaara-agent recovery-key verify|restore [--data-dir DIR] [--mode service|user]
 /// siaara-agent samples DIR [--full]
-/// siaara-agent install|uninstall|start|stop|restart ...   (M3 Step 1, stage 5)
+/// siaara-agent install [--type standard|single] [--address ADDRESS|every] [--firewall yes|no] [--yes]
+/// siaara-agent uninstall | start | stop | restart
 /// </code>
 /// Exit codes: 0 done; 1 failed; 2 toolkit library missing or of another ABI; 3 not set up; 4 written by a newer
 /// version (nothing changed); 5 the agent is not running; 6 refused (not allowed); 7 the data is locked; 64 usage;
@@ -46,7 +47,8 @@ internal static class Program
         string? sub = command == "recovery-key" && args.Length > 1 ? args[1] : null;
         var rest = new List<string>(args.Skip(sub is null ? 1 : 2));
         string? dataDir = null, store = null, modeText = null;
-        bool verbose = false, full = false, audit = false;
+        bool verbose = false, full = false, audit = false, yes = false;
+        string? typeText = null, addressText = null, firewallText = null;
         var positional = new List<string>();
         for (int i = 0; i < rest.Count; i++)
         {
@@ -58,6 +60,10 @@ internal static class Program
                 case "--verbose": verbose = true; break;
                 case "--full": full = true; break;
                 case "--audit": audit = true; break;
+                case "--yes": yes = true; break;
+                case "--type" when i + 1 < rest.Count && rest[i + 1] is "standard" or "single": typeText = rest[++i]; break;
+                case "--address" when i + 1 < rest.Count: addressText = rest[++i]; break;
+                case "--firewall" when i + 1 < rest.Count && rest[i + 1] is "yes" or "no": firewallText = rest[++i]; break;
                 default:
                     if (rest[i].StartsWith("--", StringComparison.Ordinal))
                     {
@@ -88,6 +94,18 @@ internal static class Program
                 return await RecoveryVerifyAsync(o).ConfigureAwait(false);
             case "recovery-key" when sub is "restore":
                 return await RecoveryRestoreAsync(o).ConfigureAwait(false);
+            case "install":
+                return await Install.Installer.InstallAsync(new Install.InstallOptions
+                {
+                    Type = typeText switch { "standard" => InstallType.Standard, "single" => InstallType.SingleWorkstation, _ => null },
+                    Address = addressText == "every" ? "" : addressText,
+                    Firewall = firewallText switch { "yes" => true, "no" => false, _ => null },
+                    AssumeDefaults = yes,
+                }, Install.Installer.ForThisOs(), Console.In, Console.Out).ConfigureAwait(false);
+            case "uninstall":
+                return await Install.Installer.UninstallAsync(Install.Installer.ForThisOs(), Console.Out).ConfigureAwait(false);
+            case "start" or "stop" or "restart":
+                return await ServiceCommandAsync(command).ConfigureAwait(false);
             case "samples" when positional.Count == 1:
             {
                 IReadOnlyList<string> files = SampleData.WriteDemoSet(positional[0], full);
@@ -99,6 +117,43 @@ internal static class Program
                 await Console.Error.WriteLineAsync("unknown command; see siaara-agent --help").ConfigureAwait(false);
                 return Usage;
         }
+    }
+
+    private static async Task<int> ServiceCommandAsync(string command)
+    {
+        Install.IOsInstall os = Install.Installer.ForThisOs();
+        if (!os.IsElevated)
+        {
+            await Console.Error.WriteLineAsync(OperatingSystem.IsWindows() ? "Run this as an administrator." : "Run this with sudo.").ConfigureAwait(false);
+            return 6;
+        }
+        if (!os.IsRegistered)
+        {
+            await Console.Error.WriteLineAsync("The SIAARA agent is not installed as a service (siaara-agent install).").ConfigureAwait(false);
+            return 3;
+        }
+        try
+        {
+            if (command is "stop" or "restart")
+            {
+                os.Stop();
+            }
+            if (command is "start" or "restart")
+            {
+                os.Start();
+                if (!await Install.Installer.WaitForAgentAsync(os.Endpoint, TimeSpan.FromSeconds(60)).ConfigureAwait(false))
+                {
+                    await Console.Error.WriteLineAsync("Started, but the agent does not answer: see the OS log.").ConfigureAwait(false);
+                    return 1;
+                }
+            }
+        }
+        catch (Install.InstallException e)
+        {
+            await Console.Error.WriteLineAsync(e.Message).ConfigureAwait(false);
+            return 1;
+        }
+        return 0;
     }
 
     private const string HelpText = """
@@ -118,6 +173,13 @@ internal static class Program
                        Check a recovery key, or put the data back under this computer's key store with it.
           samples DIR [--full]
                        Write synthetic, non-patient sample data.
+          install [--type standard|single] [--address ADDRESS|every] [--firewall yes|no] [--yes]
+                       Install the agent as a system service (administrator / sudo). Asks for anything not given;
+                       --yes takes the defaults (standard, main network card, firewall rule). The recovery key's check
+                       group is always typed back. Run again on an installed computer to update the program.
+          uninstall    Remove the service, the firewall rule and empty groups. The data and its keys stay.
+          start | stop | restart
+                       Start, stop or restart the installed service (administrator / sudo).
 
         Exit codes: 0 done, 1 failed, 2 toolkit library problem, 3 not set up, 4 newer format (nothing changed),
         5 agent not running, 6 not allowed, 7 data locked, 64 usage, 70 not started by the service manager.
@@ -179,22 +241,34 @@ internal static class Program
         {
             tries.Add(AgentProtocol.EndpointFor(AgentMode.Service, AppPaths.ForMachine()));
         }
+        bool denied = false;
         foreach (string e in tries.Distinct(StringComparer.Ordinal))
         {
             try
             {
                 return (await AgentIpcClient.ConnectAsync(e, TimeSpan.FromSeconds(3)).ConfigureAwait(false), e);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TimeoutException)
+            catch (UnauthorizedAccessException)
+            {
+                denied = true;
+            }
+            catch (Exception ex) when (ex is IOException or TimeoutException)
             {
                 // Next.
             }
         }
-        return (null, tries[^1]);
+        return (null, denied ? Denied : tries[^1]);
     }
 
-    private static async Task<int> NotRunningAsync()
+    private const string Denied = "denied";
+
+    private static async Task<int> NotRunningAsync(string endpoint)
     {
+        if (endpoint == Denied)
+        {
+            await Console.Error.WriteLineAsync(AgentIpcClient.NotAllowedMessage).ConfigureAwait(false);
+            return 6;
+        }
         await Console.Error.WriteLineAsync("The SIAARA agent is not running. Start it with: "
             + (OperatingSystem.IsWindows() ? "sc start SiaaraAgent" : OperatingSystem.IsMacOS() ? "sudo launchctl kickstart -k system/in.sthraas.siaara.agent"
                 : "sudo systemctl start siaara-agent")).ConfigureAwait(false);
@@ -206,10 +280,10 @@ internal static class Program
 
     private static async Task<int> StatusAsync(AgentOptions o, bool either)
     {
-        (AgentIpcClient? c, _) = await ConnectAsync(o, either).ConfigureAwait(false);
+        (AgentIpcClient? c, string ep) = await ConnectAsync(o, either).ConfigureAwait(false);
         if (c is null)
         {
-            return await NotRunningAsync().ConfigureAwait(false);
+            return await NotRunningAsync(ep).ConfigureAwait(false);
         }
         await using (c.ConfigureAwait(false))
         {
@@ -225,10 +299,10 @@ internal static class Program
 
     private static async Task<int> SetAddressAsync(AgentOptions o, string address, bool either)
     {
-        (AgentIpcClient? c, _) = await ConnectAsync(o, either).ConfigureAwait(false);
+        (AgentIpcClient? c, string ep) = await ConnectAsync(o, either).ConfigureAwait(false);
         if (c is null)
         {
-            return await NotRunningAsync().ConfigureAwait(false);
+            return await NotRunningAsync(ep).ConfigureAwait(false);
         }
         await using (c.ConfigureAwait(false))
         {

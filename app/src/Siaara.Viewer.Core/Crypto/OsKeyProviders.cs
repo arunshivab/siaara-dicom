@@ -26,15 +26,44 @@ public sealed class WindowsKeyStoreProvider : IKeyProvider
     private const byte OaepSha256 = 1;
     private const byte OaepSha1 = 2;
 
+    /// <summary>The CNG provider name of Windows' software key store (machine keys protected by the OS, used without a TPM).</summary>
+    public const string SoftwareProvider = "Microsoft Software Key Storage Provider";
+
     private readonly string _keyName;
     private readonly bool _tpm;
     private readonly bool _machineKey;
+    private readonly string _provider;
 
-    private WindowsKeyStoreProvider(string keyName, bool tpm, bool machineKey)
+    private WindowsKeyStoreProvider(string keyName, bool tpm, bool machineKey, string provider = PlatformProvider)
     {
         _keyName = keyName;
         _tpm = tpm;
         _machineKey = machineKey;
+        _provider = provider;
+    }
+
+    /// <summary>
+    /// A machine key in Windows' software key store (no TPM), for the service: created by the installer with an access
+    /// list for the service account (see <see cref="GrantTo"/>). It is used like the TPM key.
+    /// </summary>
+    /// <param name="keyName">The CNG key name.</param>
+    /// <returns>The provider (the key is created on first use).</returns>
+    public static WindowsKeyStoreProvider SoftwareMachineKey(string keyName) => new(keyName, tpm: true, machineKey: true, SoftwareProvider);
+
+    /// <summary>
+    /// Gives the service account (and SYSTEM and Administrators) use of the machine key, and nobody else (install: the
+    /// installer creates the key, the service uses it).
+    /// </summary>
+    /// <param name="sddl">The access list in SDDL, for example "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;S-1-5-80-...)".</param>
+    public void GrantTo(string sddl)
+    {
+        ArgumentNullException.ThrowIfNull(sddl);
+        var sd = new System.Security.AccessControl.RawSecurityDescriptor(sddl);
+        byte[] bytes = new byte[sd.BinaryLength];
+        sd.GetBinaryForm(bytes, 0);
+        using CngKey k = OpenOrCreate();
+        // NCRYPT_SECURITY_DESCR_PROPERTY with DACL_SECURITY_INFORMATION (4).
+        k.SetProperty(new CngProperty("Security Descr", bytes, (CngPropertyOptions)4));
     }
 
     /// <summary>The TPM form, or null when this machine has no usable TPM (the key is created on first use).</summary>
@@ -67,7 +96,8 @@ public sealed class WindowsKeyStoreProvider : IKeyProvider
     public static WindowsKeyStoreProvider Dpapi() => new("", tpm: false, machineKey: false);
 
     /// <inheritdoc/>
-    public string KeyId => _tpm ? "windows-tpm:" + (_machineKey ? "machine:" : "account:") + _keyName : "windows-dpapi:" + Environment.UserName;
+    public string KeyId => !_tpm ? "windows-dpapi:" + Environment.UserName
+        : (_provider == SoftwareProvider ? "windows-cng:" : "windows-tpm:") + (_machineKey ? "machine:" : "account:") + _keyName;
 
     /// <inheritdoc/>
     public bool IsAvailable
@@ -80,7 +110,7 @@ public sealed class WindowsKeyStoreProvider : IKeyProvider
             }
             try
             {
-                return CngKey.Exists(_keyName, new CngProvider(PlatformProvider), Options());
+                return CngKey.Exists(_keyName, new CngProvider(_provider), Options());
             }
             catch (CryptographicException)
             {
@@ -149,9 +179,9 @@ public sealed class WindowsKeyStoreProvider : IKeyProvider
         int n = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(wrapped.Slice(2, 2));
         if (!IsAvailable)
         {
-            throw new KeyLockedException("The TPM key " + _keyName + " is not available.");
+            throw new KeyLockedException("The key " + _keyName + " is not available in " + _provider + ".");
         }
-        using CngKey k = CngKey.Open(_keyName, new CngProvider(PlatformProvider), Options());
+        using CngKey k = CngKey.Open(_keyName, new CngProvider(_provider), Options());
         using var rsa = new RSACng(k);
         byte[] inter = rsa.Decrypt(wrapped.Slice(4, n).ToArray(), wrapped[1] == OaepSha1 ? RSAEncryptionPadding.OaepSHA1 : RSAEncryptionPadding.OaepSHA256);
         try
@@ -183,7 +213,7 @@ public sealed class WindowsKeyStoreProvider : IKeyProvider
     {
         if (_tpm && IsAvailable)
         {
-            using CngKey k = CngKey.Open(_keyName, new CngProvider(PlatformProvider), Options());
+            using CngKey k = CngKey.Open(_keyName, new CngProvider(_provider), Options());
             k.Delete();
         }
     }
@@ -192,7 +222,7 @@ public sealed class WindowsKeyStoreProvider : IKeyProvider
 
     private CngKey OpenOrCreate()
     {
-        var provider = new CngProvider(PlatformProvider);
+        var provider = new CngProvider(_provider);
         if (CngKey.Exists(_keyName, provider, Options()))
         {
             return CngKey.Open(_keyName, provider, Options());
@@ -403,6 +433,8 @@ public static class RootKeyProviders
                 bool machine = rest.StartsWith("machine:", StringComparison.Ordinal);
                 string name = rest[(rest.IndexOf(':', StringComparison.Ordinal) + 1)..];
                 return WindowsKeyStoreProvider.ExistingTpm(name, machine);
+            case "windows-cng" when OperatingSystem.IsWindows():
+                return WindowsKeyStoreProvider.SoftwareMachineKey(rest[(rest.IndexOf(':', StringComparison.Ordinal) + 1)..]);
             case "windows-dpapi" when OperatingSystem.IsWindows():
                 return WindowsKeyStoreProvider.Dpapi();
             case "macos-keychain" when OperatingSystem.IsMacOS():
