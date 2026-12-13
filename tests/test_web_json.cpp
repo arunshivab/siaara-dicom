@@ -807,6 +807,12 @@ TEST_CASE("web/dicom json and xml decode before splitting; UN re-typing only for
     CHECK(meta->find(0x00020010)->vr == VR::UN);
     CHECK(meta->find(0x00080000)->vr == VR::UN);
 
+    // R-251: a US sent directly with 3 bytes is kept as UN with its bytes.
+    auto odd_us = dataset_from_json(R"({"00280010":{"vr":"US","InlineBinary":"AQID"}})");
+    REQUIRE(odd_us.is_ok());
+    CHECK(odd_us->find(0x00280010)->vr == VR::UN);
+    CHECK_EQ(odd_us->find(0x00280010)->value.size(), 3u);
+
     // Strict Person Name errors name the tag.
     Dataset four;
     four.put(make(0x00080090, VR::PN, "A=B=C=D"));

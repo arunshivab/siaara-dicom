@@ -326,7 +326,10 @@ private:
                     return Status::ok();
                 }
             }
-            if (e.vr == VR::UN && opt_.un_to_dictionary_vr) e.vr = detail::dictionary_vr_for_un(e.tag, bytes);
+            // R-251 (Arun, 13 Dec): a fixed-width VR whose bytes are not a whole number of values
+            // is kept as UN with its bytes, never refused or cut.
+            if (const std::size_t w = vr_value_size(e.vr); w > 1 && bytes.size() % w) e.vr = VR::UN;
+            else if (e.vr == VR::UN && opt_.un_to_dictionary_vr) e.vr = detail::dictionary_vr_for_un(e.tag, bytes);
             e.value = detail::to_bytes(std::move(bytes));
             return Status::ok();
         }
