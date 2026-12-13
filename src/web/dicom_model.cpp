@@ -138,6 +138,31 @@ std::vector<std::string_view> split_values(std::string_view raw, VR vr) {
     return out;
 }
 
+bool vr_is_text(VR vr) noexcept {
+    switch (vr) {
+        case VR::AE: case VR::AS: case VR::CS: case VR::DA: case VR::DS: case VR::DT: case VR::IS:
+        case VR::LO: case VR::LT: case VR::PN: case VR::SH: case VR::ST: case VR::TM: case VR::UC:
+        case VR::UI: case VR::UR: case VR::UT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool text_has_no_exact_form(std::string_view raw, VR vr, const Charset& cs, bool for_xml) {
+    std::string d;
+    if (!decode_value(raw, vr, cs, true, d)) return true;
+    if (!for_xml) return false;
+    for (std::size_t i = 0; i < d.size(); ++i) {
+        const auto c = static_cast<unsigned char>(d[i]);
+        if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') return true;
+        if (c == 0xEF && i + 2 < d.size() && static_cast<unsigned char>(d[i + 1]) == 0xBF &&
+            (static_cast<unsigned char>(d[i + 2]) == 0xBE || static_cast<unsigned char>(d[i + 2]) == 0xBF))
+            return true;
+    }
+    return false;
+}
+
 bool decode_value(std::string_view raw, VR vr, const Charset& cs, bool strict, std::string& out) {
     static const charset::CharacterSet kDefault{};
     const charset::CharacterSet& set = charset::vr_uses_character_set(vr) ? cs.set : kDefault;

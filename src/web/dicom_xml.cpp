@@ -84,6 +84,12 @@ private:
                 return Status(Errc::Malformed, "PN value with more than 3 component groups or 5 components in " + detail::tag_text(e.tag), 0, e.tag);
             vr = VR::UN;
         }
+        // D1: a text value with no exact text form keeps its bytes as UN (default), unless the
+        // caller asked for U+FFFD replacement or strict_charset (which refuses it below).
+        if (vr != VR::UN && !e.is_encapsulated() && detail::vr_is_text(vr) && !opt_.strict_charset &&
+            opt_.undecodable_text == UndecodableText::Encode &&
+            detail::text_has_no_exact_form(e.value.as_chars(), vr, cs, true))
+            vr = VR::UN;
         out_.append("<DicomAttribute tag=\"");
         out_.append(detail::tag_hex(e.tag));
         out_.append("\" vr=\"");

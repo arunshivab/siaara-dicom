@@ -10,11 +10,14 @@ namespace Siaara;
 [Flags]
 public enum DicomJsonOptions
 {
-    /// <summary>Numbers as JSON numbers, U+FFFD for unconvertible text.</summary>
+    /// <summary>Numbers as JSON numbers; text that is not characters of its character set as vr "UN" with its exact bytes.</summary>
     None = 0,
     /// <summary>DS and IS values as JSON strings.</summary>
     NumbersAsStrings = C.SIAARA_JSON_NUMBERS_AS_STRINGS,
-    /// <summary>Fail instead of writing U+FFFD for unconvertible text.</summary>
+    /// <summary>
+    /// Fail on text that is not characters of its character set. By default such a value is
+    /// written as vr "UN" with its exact bytes (InlineBinary); see <see cref="ReplaceUndecodable"/>.
+    /// </summary>
     StrictCharset = C.SIAARA_JSON_STRICT_CHARSET,
     /// <summary>Add "keyword" and "name" to private attributes the private dictionary knows (not PS3.18 members).</summary>
     PrivateNames = C.SIAARA_JSON_PRIVATE_NAMES,
@@ -24,6 +27,11 @@ public enum DicomJsonOptions
     /// with its exact bytes (InlineBinary).
     /// </summary>
     StrictPersonName = C.SIAARA_JSON_STRICT_PERSON_NAME,
+    /// <summary>
+    /// Write text that is not characters of its character set with U+FFFD for each such byte (the
+    /// value changes) instead of as vr "UN" with its exact bytes. Ignored with <see cref="StrictCharset"/>.
+    /// </summary>
+    ReplaceUndecodable = C.SIAARA_JSON_REPLACE_UNDECODABLE,
 }
 
 /// <summary>

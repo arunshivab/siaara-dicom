@@ -23,10 +23,12 @@
   Needs only Windows PowerShell 5.1, the GitHub CLI (gh, signed in) and the OpenSSH client that
   comes with Windows.
 
-  -NoAttestationOk (default: off) lets step 4 go on for a file that has no attestation that can
-  be checked (a private repository without GitHub Enterprise Cloud makes none); every such file
-  is listed before you confirm. A file whose attestation exists but does not verify always stops
-  the script.
+  -NoAttestationOk (default: off) lets step 4 go on for a file that has no attestation bundle
+  attached and whose check against GitHub's attestation store fails for ANY reason (no
+  attestation, as in a private repository without GitHub Enterprise Cloud, or one that does not
+  verify); every such file is listed before you confirm. A file whose attached bundle does not
+  verify always stops the script. (R-266: narrowing this, and a substitute anchor for a private
+  repository, is open.)
 
   -CheckSignersFile <path> only reads and checks a release-signers file (step 2) and exits; the
   CI runs it on the committed .github/release-signers so the parsing cannot break unnoticed (R-258).

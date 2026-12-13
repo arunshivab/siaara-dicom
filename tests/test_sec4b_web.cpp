@@ -590,7 +590,11 @@ TEST_CASE("web/sec4 T-P3-1 QIDO-RS results carry the Retrieve URL of their level
 
 // ---------------------------------------------------------------- JSON / XML: bytes outside the character set
 TEST_CASE("web/sec4 JSON and XML write U+FFFD for bytes outside the declared character set, never a guess") {
+    // D1 (14 Dec 2026): U+FFFD only with UndecodableText::Replace; by default such a value is UN
+    // with its exact bytes (checked in "web/D1 ..." below).
     const std::string fffd = "\xEF\xBF\xBD";
+    web::ModelWriteOptions replace;
+    replace.undecodable_text = web::UndecodableText::Replace;
     {  // No Specific Character Set (default repertoire) with a Latin-1 byte, as in old files.
         Dataset ds;
         Element e;
@@ -600,11 +604,11 @@ TEST_CASE("web/sec4 JSON and XML write U+FFFD for bytes outside the declared cha
         e.value = Bytes::copy_of(raw.data(), raw.size());
         ds.put(std::move(e));
         std::string json;
-        REQUIRE(web::dataset_to_json(ds, json).is_ok());
+        REQUIRE(web::dataset_to_json(ds, json, replace).is_ok());
         CHECK(json.find("M" + fffd + "ller") != std::string::npos);
         CHECK(json.find("M\xC3\xBCller") == std::string::npos);  // not guessed as Latin-1
         std::string xml;
-        REQUIRE(web::dataset_to_xml(ds, xml).is_ok());
+        REQUIRE(web::dataset_to_xml(ds, xml, replace).is_ok());
         CHECK(xml.find("M" + fffd + "ller") != std::string::npos);
         // The raw bytes are still what the data set holds.
         CHECK(ds.get_raw_string(tags::PatientName).value_or("") == raw);
@@ -619,7 +623,7 @@ TEST_CASE("web/sec4 JSON and XML write U+FFFD for bytes outside the declared cha
         e.value = Bytes::copy_of(raw.data(), raw.size());
         ds.put(std::move(e));
         std::string json;
-        REQUIRE(web::dataset_to_json(ds, json).is_ok());
+        REQUIRE(web::dataset_to_json(ds, json, replace).is_ok());
         CHECK(json.find("caf" + fffd + fffd) != std::string::npos);
         web::ModelWriteOptions strict;
         strict.strict_charset = true;
@@ -639,4 +643,40 @@ TEST_CASE("web/sec4 JSON and XML write U+FFFD for bytes outside the declared cha
         REQUIRE(web::dataset_to_json(ds, json).is_ok());
         CHECK(json.find("M\xC3\xBCller") != std::string::npos);
     }
+}
+
+TEST_CASE("web/D1 text with no exact text form is written as UN with its exact bytes and reads back unchanged") {
+    Dataset ds;
+    Element e;
+    e.tag = tags::PatientName;
+    e.vr = VR::PN;
+    const std::string raw = "M\xFCller^Hans ";  // default repertoire: 0xFC is not a character
+    e.value = Bytes::copy_of(raw.data(), raw.size());
+    ds.put(std::move(e));
+    (void)ds.set_bytes(0x00081030, VR::LO, Bytes::copy_of("ab\x01" "cd", 5));  // C0 control: fine in JSON, not in XML
+    for (bool xml : {false, true}) {
+        std::string out;
+        REQUIRE((xml ? web::dataset_to_xml(ds, out) : web::dataset_to_json(ds, out)).is_ok());
+        CHECK(out.find("\xEF\xBF\xBD") == std::string::npos);  // no U+FFFD anywhere
+        auto back = xml ? web::dataset_from_xml(out) : web::dataset_from_json(out);
+        REQUIRE(back.is_ok());
+        const Element* pn = back->find(tags::PatientName);
+        REQUIRE(pn != nullptr);
+        CHECK(pn->vr == VR::UN);  // not printable ASCII, so not re-typed (R-245)
+        CHECK(std::string(pn->value.as_chars()) == raw);
+        const Element* lo = back->find(0x00081030);
+        REQUIRE(lo != nullptr);
+        CHECK(lo->vr == (xml ? VR::UN : VR::LO));
+        CHECK(std::string(lo->value.as_chars()) == "ab\x01" "cd");
+    }
+    // Strict refuses; Replace gives U+FFFD.
+    web::ModelWriteOptions strict;
+    strict.strict_charset = true;
+    std::string out;
+    CHECK(!web::dataset_to_json(ds, out, strict).is_ok());
+    web::ModelWriteOptions replace;
+    replace.undecodable_text = web::UndecodableText::Replace;
+    out.clear();
+    REQUIRE(web::dataset_to_json(ds, out, replace).is_ok());
+    CHECK(out.find("M\xEF\xBF\xBDller") != std::string::npos);
 }

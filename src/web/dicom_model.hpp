@@ -28,6 +28,7 @@ struct BulkReference {
 };
 
 enum class PersonNameUnfit { Encode, Error };
+enum class UndecodableText { Encode, Replace };
 
 struct ModelWriteOptions {
     // Called for every non-sequence element; returning a URI writes BulkDataURI (JSON) or
@@ -42,8 +43,16 @@ struct ModelWriteOptions {
     // byte stream (items + sequence delimiter, PS3.5 A.4). When false it is an error.
     bool inline_encapsulated = true;
     // Text that cannot be converted to UTF-8 from its Specific Character Set is an error
-    // (Errc::Unsupported). When false, unconvertible bytes become U+FFFD.
+    // (Errc::Unsupported). When false, undecodable_text below decides.
     bool strict_charset = false;
+    // D1 (14 Dec 2026), when strict_charset is false: a text value with bytes that are not
+    // characters of its character set (or, in XML, that decodes to characters XML 1.0 cannot
+    // carry: C0 controls other than TAB, LF and CR, U+FFFE, U+FFFF) has no exact JSON / XML text
+    // form. Encode (default): the attribute is written with vr UN and its exact bytes as
+    // InlineBinary, as for a Person Name that does not fit, so nothing is lost and a read back
+    // keeps the bytes. Replace: the text is written with U+FFFD for each such byte (the value is
+    // then changed; the behaviour before 0.1.0's D1).
+    UndecodableText undecodable_text = UndecodableText::Encode;
     // XML: keyword="..." on public attributes, and on private attributes whose Private Creator and
     // element the private dictionary knows (docs/PRIVATE_DICTIONARY.md).
     bool xml_keywords = true;
@@ -118,6 +127,12 @@ std::vector<std::string_view> split_values(std::string_view raw, VR vr);
 // instead. Delimiters come out only where the bytes held real delimiters, so the result can be
 // split on '\\', '=' and '^'.
 bool decode_value(std::string_view raw, VR vr, const Charset& cs, bool strict, std::string& out);
+// True for the VRs written as JSON / XML text (character string VRs other than PN groups' own
+// handling: AE AS CS DA DS DT IS LO LT PN SH ST TM UC UI UR UT).
+bool vr_is_text(VR vr) noexcept;
+// D1: true when the value of a text VR has no exact text form: decoding it replaces a byte, or
+// (for_xml) it decodes to a character XML 1.0 cannot carry.
+bool text_has_no_exact_form(std::string_view raw, VR vr, const Charset& cs, bool for_xml);
 // DS/IS value to JSON: true if it should be a number token.
 bool number_is_safe(std::string_view v, VR vr) noexcept;
 // Shortest text that reads back to the same float / double ("NaN", "Infinity", "-Infinity" for

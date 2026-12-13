@@ -73,7 +73,11 @@ C ABI version 1 (`SIAARA_ABI_VERSION`).
   JSON and XML text is decoded from the Specific Character Set (ISO 2022 escapes included)
   before it is split into values, Person Name groups and components. Reading DICOM JSON or XML
   gives UTF-8 text, so Specific Character Set becomes ISO_IR 192 where non-ASCII text arrived: at
-  the top level and in any sequence item that carries its own (0008,0005). A fixed-width value whose
+  the top level and in any sequence item that carries its own (0008,0005). A text value whose
+  bytes are not characters of its character set (or, in XML, decode to characters XML 1.0
+  cannot carry) is written as vr UN with its exact bytes, never with U+FFFD, so nothing is lost;
+  `SIAARA_JSON_REPLACE_UNDECODABLE` / `DicomJsonOptions.ReplaceUndecodable` /
+  `UndecodableText::Replace` write U+FFFD instead, and strict character-set writing refuses it. A fixed-width value whose
   length is not a whole number of values (a 3-byte US) is read back as UN with its bytes,
   never cut or refused.
 - Validation against the IOD of the SOP class, and a repair function with a report.

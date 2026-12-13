@@ -160,14 +160,17 @@ TEST_CASE("rc2 P3-6: DICOM JSON and XML give U+FFFD for a byte above 0x7F in a V
     CHECK(std::string(buf) == "M\xEF\xBF\xBDR");
     REQUIRE(siaara_dataset_get_utf8(h, 0x00100010, 0, buf, sizeof buf, &need) == SIAARA_OK);
     CHECK(std::string(buf) == "M\xC3\xBCller");
+    // D1: U+FFFD only when asked for; by default the CS value is UN with its bytes.
+    web::ModelWriteOptions replace;
+    replace.undecodable_text = web::UndecodableText::Replace;
     std::string json;
-    REQUIRE(web::dataset_to_json(ds, json));
+    REQUIRE(web::dataset_to_json(ds, json, replace));
     CHECK(json.find("M\xEF\xBF\xBDR") != std::string::npos);  // was "M\xC3\xBCR" (decoded as Latin-1)
     CHECK(json.find("M\xC3\xBCR") == std::string::npos);
     CHECK(json.find("M\xC3\xBCller") != std::string::npos);    // PN and LO still use the character set
     CHECK(json.find("K\xC3\xBChl") != std::string::npos);
     std::string xml;
-    REQUIRE(web::dataset_to_xml(ds, xml));
+    REQUIRE(web::dataset_to_xml(ds, xml, replace));
     CHECK(xml.find("M\xEF\xBF\xBDR") != std::string::npos);
     CHECK(xml.find("M\xC3\xBCller") != std::string::npos);
     // The stored bytes are untouched.
