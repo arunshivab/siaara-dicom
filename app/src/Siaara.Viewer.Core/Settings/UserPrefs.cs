@@ -28,7 +28,7 @@ public sealed class OverlayTemplateSetting
     public IList<string> BottomRight { get; init; } = [];
 }
 
-/// <summary>User settings (settings.json). No secrets are ever stored here.</summary>
+/// <summary>User settings (the settings file). No secrets are ever stored here.</summary>
 public sealed class UserPrefs
 {
     /// <summary>Settings file version.</summary>

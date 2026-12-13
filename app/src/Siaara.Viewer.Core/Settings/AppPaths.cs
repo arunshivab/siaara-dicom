@@ -36,14 +36,20 @@ public sealed class AppPaths
     /// <summary>Default store root.</summary>
     public string DefaultStoreRoot => Path.Combine(BaseFolder, "store");
 
-    /// <summary>settings.json.</summary>
-    public string SettingsFile => Path.Combine(BaseFolder, "settings.json");
+    /// <summary>The settings (network nodes included), encrypted (M3 Step 1, B20).</summary>
+    public string SettingsFile => Path.Combine(BaseFolder, "settings.enc");
+
+    /// <summary>Folder of the key ring and the key file of the key-file provider (owner-only).</summary>
+    public string KeyFolder => Path.Combine(BaseFolder, "keys");
+
+    /// <summary>The install's key ring (wrapped keys only).</summary>
+    public string KeyRingFile => Path.Combine(KeyFolder, "keyring.json");
 
     /// <summary>Log folder.</summary>
     public string LogFolder => Path.Combine(BaseFolder, "logs");
 
-    /// <summary>Audit log file.</summary>
-    public string AuditFile => Path.Combine(BaseFolder, "audit", "audit.jsonl");
+    /// <summary>Audit log file (the current record file of the encrypted trail).</summary>
+    public string AuditFile => Path.Combine(BaseFolder, "audit", "audit.rec");
 
     /// <summary>Annotation folder.</summary>
     public string AnnotationFolder => Path.Combine(BaseFolder, "annotations");
@@ -70,6 +76,7 @@ public sealed class AppPaths
         Platform.OwnerOnly.CreateDirectory(AnnotationFolder);
         Platform.OwnerOnly.CreateDirectory(LaunchFolder);
         Platform.OwnerOnly.CreateDirectory(SecretsFolder);
+        Platform.OwnerOnly.CreateDirectory(KeyFolder);
     }
 
     /// <summary>

@@ -21,6 +21,9 @@ public enum AuditKeyProtection
 
     /// <summary>A generic-password item in the user's macOS login keychain.</summary>
     MacKeychain,
+
+    /// <summary>An envelope file under the install's key-encryption key (M3 Step 1, B21; the agent's form).</summary>
+    KeyEncryptionKey,
 }
 
 /// <summary>The audit key and how it is protected.</summary>
@@ -57,6 +60,49 @@ public static class AuditKeys
 
     /// <summary>Always the owner-only key file (tests; also what Linux uses).</summary>
     public static IAuditKeySource KeyFile { get; } = new FileSource();
+
+    /// <summary>
+    /// The agent's audit key (M3 Step 1, B21): 32 random bytes in audit.key.enc under the install's key-encryption key.
+    /// While the key ring is locked it cannot be loaded (<see cref="Crypto.KeyLockedException"/>); the audit log then writes
+    /// to a write-only segment that is signed into the chain when the key is back.
+    /// </summary>
+    /// <param name="files">Encrypted file access.</param>
+    /// <returns>The source.</returns>
+    public static IAuditKeySource UnderKeyRing(Crypto.ProtectedFiles files) => new RingSource(files ?? throw new ArgumentNullException(nameof(files)));
+
+    /// <summary>The file of the agent's audit key in an audit folder.</summary>
+    /// <param name="auditFolder">Folder.</param>
+    /// <returns>Its path.</returns>
+    public static string RingKeyFile(string auditFolder) => Path.Combine(auditFolder, "audit.key.enc");
+
+    private sealed class RingSource(Crypto.ProtectedFiles files) : IAuditKeySource
+    {
+        private const string Kind = "audit-key";
+
+        public AuditKey? Load(string auditFolder, bool create)
+        {
+            string path = RingKeyFile(auditFolder);
+            if (!files.Ring.IsAvailable)
+            {
+                throw new Crypto.KeyLockedException();
+            }
+            byte[]? k = files.Read(path, Kind, "audit-key");
+            if (k is not null)
+            {
+                return k.Length == KeyBytes ? new AuditKey(k, AuditKeyProtection.KeyEncryptionKey, false)
+                    : throw new CryptographicException("The audit key file is damaged.");
+            }
+            // A damaged key was kept aside and reported by ProtectedFiles; a new key is made only when asked, and the
+            // audit log then sets the trail it can no longer check aside with an alert (never continued as if intact).
+            if (!create)
+            {
+                return null;
+            }
+            byte[] key = RandomNumberGenerator.GetBytes(KeyBytes);
+            files.Write(path, Kind, "audit-key", key);
+            return new AuditKey(key, AuditKeyProtection.KeyEncryptionKey, true);
+        }
+    }
 
     /// <summary>Removes the key of a log folder from the OS store (tests and uninstall).</summary>
     /// <param name="auditFolder">Folder.</param>

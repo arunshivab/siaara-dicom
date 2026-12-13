@@ -21,12 +21,14 @@ public sealed class ViewerRuntime : IDisposable
     /// <param name="scheduler">Scheduler.</param>
     /// <param name="store">Store (opened by the host).</param>
     /// <param name="audit">Audit log.</param>
-    /// <param name="secrets">Secret store for node passwords and tokens; null = the operating system's (see SecretStores).</param>
+    /// <param name="files">Encrypted file access (every app file goes through it, M3 Step 1 B20).</param>
+    /// <param name="secrets">Secret store for node passwords and tokens; null = the encrypted store under the key ring.</param>
     public ViewerRuntime(AppPaths paths, SettingsStore settings, ToolkitScheduler scheduler, StoreService store, AuditLog audit,
-        Core.Platform.ISecretStore? secrets = null)
+        Core.Crypto.ProtectedFiles files, Core.Platform.ISecretStore? secrets = null)
     {
         ArgumentNullException.ThrowIfNull(paths);
         ArgumentNullException.ThrowIfNull(settings);
+        Files = files ?? throw new ArgumentNullException(nameof(files));
         Paths = paths;
         Settings = settings;
         Scheduler = scheduler;
@@ -34,12 +36,44 @@ public sealed class ViewerRuntime : IDisposable
         Audit = audit;
         UserPrefs p = settings.Current;
         Cache = new RenderCache(scheduler, (long)p.DecodedCacheMegabytes * 1024 * 1024, p.MaxFullHandlesPerViewport * 4);
-        Annotations = new AnnotationStore(paths.AnnotationFolder, Environment.UserName);
+        Annotations = new AnnotationStore(paths.AnnotationFolder, Environment.UserName, files);
         Import = new ImportService(store, scheduler, audit);
         Thumbnails = new ThumbnailService(store, scheduler);
         Sessions = new SessionRegistry(new ViewerServices(store, Cache, scheduler, settings, Annotations, audit));
         DataFolderWarning = paths.AccessWarning();
-        Network = new Core.Network.NetworkServices(settings, secrets ?? Core.Platform.SecretStores.ForCurrentOs(paths.SecretsFolder), store, audit);
+        Network = new Core.Network.NetworkServices(settings, secrets ?? Core.Platform.SecretStores.Protected(paths.SecretsFolder, files), store, audit);
+    }
+
+    /// <summary>Encrypted file access (key ring, damaged-file reports).</summary>
+    public Core.Crypto.ProtectedFiles Files { get; }
+
+    /// <summary>
+    /// A banner text when files failed their check since the start (B25) or a copy of the key ring was damaged, or null.
+    /// Names the kinds only (never paths, which can hold patient names); the audit log has the details.
+    /// </summary>
+    public string? DamagedFilesWarning
+    {
+        get
+        {
+            IReadOnlyList<Core.Crypto.DamagedFile> d = Files.DamagedFiles;
+            string? ring = Files.Ring.CopyProblem;
+            if (d.Count == 0 && ring is null)
+            {
+                return null;
+            }
+            var parts = new List<string>();
+            if (d.Count > 0)
+            {
+                parts.Add(d.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) + " file(s) failed their integrity check ("
+                    + string.Join(", ", d.Select(x => x.Kind).Distinct(StringComparer.Ordinal)) + "); they were kept aside, not repaired"
+                    + (d.Any(x => x.RolledBackTo is not null) ? ", and the previous good copy is in use" : ""));
+            }
+            if (ring is not null)
+            {
+                parts.Add("one copy of the key ring was damaged or missing and was written again from the other copy");
+            }
+            return string.Join(". ", parts) + ". See the audit log (file.damaged, key.ring-copy-damaged).";
+        }
     }
 
     /// <summary>Networking: nodes, remote search, retrieve and send, the receiver, the activity list.</summary>

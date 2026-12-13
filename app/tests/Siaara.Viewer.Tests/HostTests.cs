@@ -310,27 +310,21 @@ internal static class HostTests
                 StudyRow row = (await v.Runtime.Store.QueryStudiesAsync(new StudyQuery { Text = patientId }).ConfigureAwait(false)).Rows.Single();
                 T.Eq(await v.Runtime.DeleteStudyAsync(row).ConfigureAwait(false), 12);
             }
-            string audit = Path.Combine(data, "audit", "audit.jsonl");
+            string audit = Path.Combine(data, "audit", "audit.rec");
             // Folders are never written as paths (R-142).
-            string auditText = File.ReadAllText(audit);
+            string auditText = TestKeys.AuditText(audit);
             T.Check(!auditText.Contains(data, StringComparison.Ordinal) && !auditText.Contains("incoming", StringComparison.Ordinal));
             T.Check(auditText.Contains("\"root\":\"p:", StringComparison.Ordinal) && auditText.Contains("\"store\":\"p:", StringComparison.Ordinal));
-            IReadOnlyList<string> events = AuditLog.ReadEvents(audit);
+            IReadOnlyList<string> events = AuditLog.ReadEvents(audit, TestKeys.Files);
             T.Note("audit events: " + string.Join(", ", events));
             foreach (string e in RequiredEvents)
             {
                 T.Check(events.Contains(e));
             }
-            T.Check(AuditLog.Verify(audit, AuditKeys.KeyFile).IsIntact);
-            T.Check(File.ReadAllText(audit).Contains("\"patientKey\"", StringComparison.Ordinal));
+            T.Check(TestKeys.Verify(audit).IsIntact);
+            T.Check(auditText.Contains("\"patientKey\"", StringComparison.Ordinal));
             // No PHI in the app logs: neither the name, the ID nor the study UID.
-            string logs = string.Join("\n", AppLog.RecentLines) + "\n" + string.Join("\n",
-                Directory.GetFiles(Path.Combine(data, "logs")).Select(f =>
-                {
-                    using var fs = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                    using var r = new StreamReader(fs);
-                    return r.ReadToEnd();
-                }));
+            string logs = string.Join("\n", AppLog.RecentLines) + "\n" + TestKeys.LogText(Path.Combine(data, "logs"));
             T.Check(logs.Length > 0);
             T.Check(!logs.Contains("SECRETNAME", StringComparison.Ordinal));
             T.Check(!logs.Contains("E2EPATIENT", StringComparison.Ordinal));

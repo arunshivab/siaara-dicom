@@ -4,9 +4,9 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Siaara.Viewer.Core.Crypto;
 using Siaara.Viewer.Core.Logging;
 using Siaara.Viewer.Core.Platform;
-using Siaara.Viewer.Core.Settings;
 
 namespace Siaara.Viewer.Core.Audit;
 
@@ -52,13 +52,14 @@ public sealed class AuditUnavailableException : Exception
 }
 
 /// <summary>Result of checking the audit trail.</summary>
-/// <param name="IsIntact">Every line is signed with the audit key, links to the line before it, the numbers have no gap and the anchor agrees with the end.</param>
+/// <param name="IsIntact">Every line is signed with the audit key, links to the line before it, the numbers have no gap, every rotated file is closed and the anchor agrees with the end.</param>
 /// <param name="Lines">Signed lines read (all files).</param>
 /// <param name="FirstBadLine">1-based number of the first line that fails (counted over all files in order), or 0.</param>
 /// <param name="Problem">What is wrong, in plain words, or null.</param>
-/// <param name="Recovered">Torn fragments (a crash in the middle of a write) that a later "audit.recovered" entry accounts for.</param>
+/// <param name="Recovered">Torn records (a crash in the middle of a write) that a later "audit.recovered" entry accounts for.</param>
 /// <param name="Files">Files read (rotated ones and the current one).</param>
-public sealed record AuditVerification(bool IsIntact, int Lines, int FirstBadLine, string? Problem = null, int Recovered = 0, int Files = 0);
+/// <param name="PendingLockedSegments">Segments written while the key was locked and not yet signed into the chain (they are, once the key is back).</param>
+public sealed record AuditVerification(bool IsIntact, int Lines, int FirstBadLine, string? Problem = null, int Recovered = 0, int Files = 0, int PendingLockedSegments = 0);
 
 /// <summary>An entry as read back.</summary>
 /// <param name="Seq">Sequence number.</param>
@@ -69,19 +70,21 @@ public sealed record AuditVerification(bool IsIntact, int Lines, int FirstBadLin
 public sealed record AuditEntry(long Seq, string Event, string Outcome, string Reason, IReadOnlyDictionary<string, string> Data);
 
 /// <summary>
-/// Append-only audit trail (JSON lines). Each line carries "seq" (1, 2, 3, ...), "prev" (the "mac"
-/// of the line before it; 64 zeros for the first) and "mac": HMAC-SHA256, with the audit key
-/// (<see cref="AuditKeys"/>), of the line without its "mac" member. Without the key nobody can
-/// change, add or reorder a line unnoticed. The newest sequence number and mac are also kept in a
-/// small owner-only anchor file (audit.anchor, itself signed), so cutting lines off the end is
-/// detected. A crash in the middle of a write leaves a torn fragment; the next start ends it with
-/// a line break and writes "audit.recovered" with the fragment's SHA-256, which the check accepts.
-/// The file is rotated by size (audit.NNNNNNNNNNNN.jsonl, named after its last sequence number)
-/// and the chain continues across files. Opening reads only the anchor and the end of the file.
-/// Entries name the patient by the store's patient key; no other dataset values are written, and
-/// folders are written as a keyed hash plus their depth (<see cref="PathReference"/>).
-/// A log in the format of earlier versions (no "mac") is kept aside as audit.legacy-*.jsonl and
-/// its SHA-256 is the first thing recorded in the new trail.
+/// Append-only audit trail. Each entry is a JSON line carrying "seq" (1, 2, 3, ...), "prev" (the "mac" of the entry
+/// before it; 64 zeros for the first) and "mac": HMAC-SHA256, with the audit key, of the line without its "mac"
+/// member, so without the key nobody can change, add or reorder an entry unnoticed. The key is kept under the install's
+/// key-encryption key (<see cref="AuditKeys.UnderKeyRing"/>, M3 Step 1 B21) and the lines are stored as records of the
+/// envelope format (B20, A3): one AES-256-GCM record per line, a closing record when a file is rotated. The newest
+/// sequence number and mac are also kept in an encrypted, signed anchor file (audit.anchor), so cutting entries off the
+/// end is detected. A crash in the middle of a write leaves an incomplete record; the next start keeps that file as a
+/// rotated file and writes "audit.recovered" with the SHA-256 of the incomplete bytes, which the check accepts. Files
+/// are rotated by size (audit.NNNNNNNNNNNN.rec, named after their last sequence number) and the chain continues across
+/// files. Opening reads only the anchor and the current file (or the newest rotated one).
+/// While the key ring is locked the audit key cannot be read: entries then go, unsigned, to a write-only segment
+/// (audit.locked-*.rec, B22); when the key is back each segment's line count and SHA-256 are written into the chain as
+/// "audit.locked-segment" and the segment is kept as *.joined.rec, which the check compares. Entries name the patient
+/// by the store's patient key; no other dataset values are written, and folders are written as a keyed hash plus their
+/// depth (<see cref="PathReference"/>). Logs of earlier versions (plain JSON lines) are handled by the migration.
 /// </summary>
 public sealed class AuditLog : IDisposable
 {
@@ -89,61 +92,54 @@ public sealed class AuditLog : IDisposable
     public const string SecurityAlert = "security.alert";
 
     private const string RecoveredEvent = "audit.recovered";
+    private const string LockedSegmentEvent = "audit.locked-segment";
+    private const string Kind = "audit";
+    private const string ChainName = "audit";
+    private const string LockedName = "audit-locked";
+    private const string AnchorKind = "audit-anchor";
     private const int MacSuffixLength = 8 + 64 + 2; // ,"mac":"<64 hex>"}
     private static readonly string s_genesis = new('0', 64);
     private static readonly byte[] s_macPrefix = Encoding.ASCII.GetBytes(",\"mac\":\"");
     private readonly Lock _gate = new();
-    private readonly byte[] _key;
+    private readonly ProtectedFiles _files;
+    private readonly IAuditKeySource _keys;
     private readonly string _folder;
-    private FileStream _stream;
+    private byte[]? _key;
+    private RecordWriter? _writer;
+    private RecordWriter? _lockedWriter;
     private string _prevMac = s_genesis;
     private long _seq;
+    private long _lockedSeq;
     private bool _disposed;
     private bool _unsettled;
 
-    /// <summary>Opens (or creates) the log with the key from the OS key store and continues its chain.</summary>
-    /// <param name="path">audit.jsonl.</param>
-    public AuditLog(string path)
-        : this(path, AuditKeys.OsStore)
-    {
-    }
-
-    /// <summary>Opens (or creates) the log and continues its chain.</summary>
-    /// <param name="path">audit.jsonl.</param>
-    /// <param name="keys">Key source.</param>
+    /// <summary>Opens (or creates) the log and continues its chain; with the key ring locked, starts a write-only segment.</summary>
+    /// <param name="path">audit.rec (the current file).</param>
+    /// <param name="keys">Key source (the agent uses <see cref="AuditKeys.UnderKeyRing"/>).</param>
+    /// <param name="files">Encrypted file access.</param>
     /// <param name="maxFileBytes">Rotate when the file reaches this size (default 16 MB).</param>
-    public AuditLog(string path, IAuditKeySource keys, long maxFileBytes = 16L * 1024 * 1024)
+    public AuditLog(string path, IAuditKeySource keys, ProtectedFiles files, long maxFileBytes = 16L * 1024 * 1024)
     {
         ArgumentNullException.ThrowIfNull(keys);
+        _files = files ?? throw new ArgumentNullException(nameof(files));
+        _keys = keys;
         FilePath = Path.GetFullPath(path);
         MaxFileBytes = Math.Max(1024, maxFileBytes);
         _folder = Path.GetDirectoryName(FilePath) ?? ".";
         OwnerOnly.CreateDirectory(_folder);
-        AuditKey key = keys.Load(_folder, create: true)!;
-        _key = key.Key.ToArray();
-        KeyProtection = key.Protection;
-        var notes = new List<(string Event, string Outcome, Dictionary<string, string> Data, string? Reason)>();
-        if (key.Created && (File.Exists(FilePath) && new FileInfo(FilePath).Length > 0 || RotatedFiles(_folder).Count > 0) && !IsLegacy(FilePath))
+        KeyProtection = AuditKeyProtection.KeyEncryptionKey;
+        if (!TryLoadKey(out List<Note> notes))
         {
-            // Lines exist but their key is gone: they cannot be checked any more. Keep them aside.
-            SetAside("unverifiable", notes, "the audit key was missing; a new key was made");
+            OpenLockedSegment();
+            return;
         }
-        if (IsLegacy(FilePath))
-        {
-            SetAside("legacy", notes, null);
-        }
-        _stream = OwnerOnly.OpenAppend(FilePath);
         try
         {
-            Resume(notes);
-            foreach ((string ev, string outcome, Dictionary<string, string> data, string? reason) in notes)
-            {
-                WriteEntry(ev, outcome, data, reason);
-            }
+            StartChain(notes);
         }
         catch
         {
-            _stream.Dispose();
+            _writer?.Dispose();
             throw;
         }
     }
@@ -155,25 +151,37 @@ public sealed class AuditLog : IDisposable
     public long MaxFileBytes { get; }
 
     /// <summary>How the key is protected on this computer.</summary>
-    public AuditKeyProtection KeyProtection { get; }
+    public AuditKeyProtection KeyProtection { get; private set; }
 
     /// <summary>User name recorded with each entry.</summary>
     public string User { get; init; } = Environment.UserName;
 
-    /// <summary>Sequence number of the newest entry.</summary>
+    /// <summary>True while entries go to a write-only segment because the key ring is locked.</summary>
+    public bool IsLocked
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _key is null;
+            }
+        }
+    }
+
+    /// <summary>Sequence number of the newest entry of the chain (of the segment while locked).</summary>
     public long LastSequence
     {
         get
         {
             lock (_gate)
             {
-                return _seq;
+                return _key is null ? _lockedSeq : _seq;
             }
         }
     }
 
     /// <summary>The anchor file next to a log file.</summary>
-    /// <param name="logPath">audit.jsonl.</param>
+    /// <param name="logPath">audit.rec.</param>
     /// <returns>audit.anchor.</returns>
     public static string AnchorPath(string logPath) => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(logPath)) ?? ".", "audit.anchor");
 
@@ -215,23 +223,53 @@ public sealed class AuditLog : IDisposable
             try
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
+                if (_key is null)
+                {
+                    WriteLocked(eventName, outcome, fields, reason);
+                    return;
+                }
                 if (_unsettled)
                 {
-                    // An earlier write failed part-way: read the end of the file again and repair it first.
+                    // An earlier write failed part-way: read the end of the file again first.
                     Reopen();
                 }
                 _unsettled = true;
                 WriteEntry(eventName, outcome, fields, reason);
-                if (_stream.Length >= MaxFileBytes)
+                if (_writer!.Length >= MaxFileBytes)
                 {
                     Rotate();
                 }
                 _unsettled = false;
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ObjectDisposedException or NotSupportedException)
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ObjectDisposedException or NotSupportedException
+                or CryptographicException or InvalidDataException)
             {
                 throw new AuditUnavailableException("The audit log could not be written.", e);
             }
+        }
+    }
+
+    /// <summary>
+    /// Called when the key ring was unlocked (vault or TPM back): loads the audit key, continues the chain and signs
+    /// every write-only segment into it. False while the key is still locked.
+    /// </summary>
+    /// <returns>True when the log now writes to the signed chain.</returns>
+    public bool TryUnlock()
+    {
+        lock (_gate)
+        {
+            if (_key is not null)
+            {
+                return true;
+            }
+            if (!TryLoadKey(out List<Note> notes))
+            {
+                return false;
+            }
+            _lockedWriter?.Close("lines=" + _lockedSeq.ToString(CultureInfo.InvariantCulture));
+            _lockedWriter = null;
+            StartChain(notes);
+            return true;
         }
     }
 
@@ -258,6 +296,7 @@ public sealed class AuditLog : IDisposable
     /// often hold patient names. The value is "p:" + the first 32 hex digits of HMAC-SHA256(audit
     /// key, "path:" + full path) + "/d" + the number of path components. With the key (the owner of
     /// the log) a suspected folder can be tested against an entry; without it nothing can be guessed.
+    /// While the key is locked the hash cannot be made and only "p:locked/d" + depth is written.
     /// </summary>
     /// <param name="path">Folder or file.</param>
     /// <returns>The reference.</returns>
@@ -277,22 +316,33 @@ public sealed class AuditLog : IDisposable
             full = path;
         }
         int depth = full.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries).Length;
-        string mac = Convert.ToHexStringLower(HMACSHA256.HashData(_key, Encoding.UTF8.GetBytes("path:" + full)));
+        byte[]? key;
+        lock (_gate)
+        {
+            key = _key;
+        }
+        if (key is null)
+        {
+            return "p:locked/d" + depth.ToString(CultureInfo.InvariantCulture);
+        }
+        string mac = Convert.ToHexStringLower(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes("path:" + full)));
         return "p:" + mac[..32] + "/d" + depth.ToString(CultureInfo.InvariantCulture);
     }
 
     // ---- writing --------------------------------------------------------------------------------
 
-    private void WriteEntry(string eventName, string outcome, IReadOnlyDictionary<string, string>? fields, string? reason)
+    private readonly record struct Note(string Event, string Outcome, Dictionary<string, string> Data, string? Reason);
+
+    private static byte[] Body(long seq, string user, string eventName, string outcome, IReadOnlyDictionary<string, string>? fields, string? reason, string? prev, bool locked)
     {
         var buffer = new MemoryStream();
         using (var w = new Utf8JsonWriter(buffer))
         {
             w.WriteStartObject();
-            w.WriteNumber("seq", _seq + 1);
+            w.WriteNumber("seq", seq);
             w.WriteString("ts", DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
             w.WriteString("event", eventName);
-            w.WriteString("user", User);
+            w.WriteString("user", user);
             w.WriteString("outcome", outcome);
             if (!string.IsNullOrEmpty(reason))
             {
@@ -307,34 +357,43 @@ public sealed class AuditLog : IDisposable
                 }
             }
             w.WriteEndObject();
-            w.WriteString("prev", _prevMac);
+            if (prev is not null)
+            {
+                w.WriteString("prev", prev);
+            }
+            if (locked)
+            {
+                w.WriteBoolean("locked", true);
+            }
             w.WriteEndObject();
         }
-        byte[] body = buffer.ToArray();
-        string mac = Convert.ToHexStringLower(HMACSHA256.HashData(_key, body));
+        return buffer.ToArray();
+    }
+
+    private void WriteEntry(string eventName, string outcome, IReadOnlyDictionary<string, string>? fields, string? reason)
+    {
+        byte[] body = Body(_seq + 1, User, eventName, outcome, fields, reason, _prevMac, locked: false);
+        string mac = Convert.ToHexStringLower(HMACSHA256.HashData(_key!, body));
         // body is {...}: the line is the same object with "mac" as its last member.
-        var line = new byte[body.Length - 1 + MacSuffixLength + 1];
-        body.AsSpan(0, body.Length - 1).CopyTo(line);
-        int at = body.Length - 1;
-        s_macPrefix.CopyTo(line.AsSpan(at));
-        at += s_macPrefix.Length;
-        at += Encoding.ASCII.GetBytes(mac, line.AsSpan(at));
-        line[at++] = (byte)'"';
-        line[at++] = (byte)'}';
-        line[at] = (byte)'\n';
-        // One write call for the whole line, then to the disk, then the anchor.
-        _stream.Write(line);
-        _stream.Flush(flushToDisk: true);
+        string line = Encoding.UTF8.GetString(body, 0, body.Length - 1) + ",\"mac\":\"" + mac + "\"}";
+        _writer!.WriteLine(line);
         _prevMac = mac;
         _seq++;
         WriteAnchor();
     }
 
+    private void WriteLocked(string eventName, string outcome, IReadOnlyDictionary<string, string>? fields, string? reason)
+    {
+        byte[] body = Body(_lockedSeq + 1, User, eventName, outcome, fields, reason, null, locked: true);
+        _lockedWriter!.WriteLine(Encoding.UTF8.GetString(body));
+        _lockedSeq++;
+    }
+
     private void WriteAnchor()
     {
         string seq = _seq.ToString(CultureInfo.InvariantCulture);
-        string tag = AnchorTag(_key, seq, _prevMac);
-        AtomicFile.WriteAllBytes(AnchorPath(FilePath), Encoding.ASCII.GetBytes("{\"seq\":" + seq + ",\"mac\":\"" + _prevMac + "\",\"tag\":\"" + tag + "\"}\n"));
+        string tag = AnchorTag(_key!, seq, _prevMac);
+        _files.Write(AnchorPath(FilePath), AnchorKind, AnchorKind, Encoding.ASCII.GetBytes("{\"seq\":" + seq + ",\"mac\":\"" + _prevMac + "\",\"tag\":\"" + tag + "\"}"));
     }
 
     private static string AnchorTag(byte[] key, string seq, string mac) =>
@@ -342,62 +401,116 @@ public sealed class AuditLog : IDisposable
 
     private void Reopen()
     {
-        _stream.Dispose();
-        _stream = OwnerOnly.OpenAppend(FilePath);
+        _writer?.Dispose();
+        _writer = null;
         _seq = 0;
         _prevMac = s_genesis;
-        var notes = new List<(string Event, string Outcome, Dictionary<string, string> Data, string? Reason)>();
-        Resume(notes);
-        foreach ((string ev, string outcome, Dictionary<string, string> data, string? reason) in notes)
+        StartChain([]);
+    }
+
+    private string RotatedName(long seq)
+    {
+        string name = "audit." + seq.ToString("D12", CultureInfo.InvariantCulture) + ".rec";
+        for (int n = 1; File.Exists(Path.Combine(_folder, name)); n++)
         {
-            WriteEntry(ev, outcome, data, reason);
+            name = "audit." + seq.ToString("D12", CultureInfo.InvariantCulture) + ".t" + n.ToString(CultureInfo.InvariantCulture) + ".rec";
         }
+        return name;
     }
 
     private void Rotate()
     {
-        string name = "audit." + _seq.ToString("D12", CultureInfo.InvariantCulture) + ".jsonl";
-        _stream.Dispose();
+        string name = RotatedName(_seq);
+        _writer!.Close(ClosingSummary(_seq, _prevMac));
         File.Move(FilePath, Path.Combine(_folder, name), overwrite: false);
-        _stream = OwnerOnly.OpenAppend(FilePath);
+        _writer = RecordWriter.Create(_files.Ring, FilePath, Kind, ChainName);
         WriteEntry("audit.rotated", AuditOutcome.Success, new Dictionary<string, string> { ["previous"] = name }, null);
     }
 
+    private static string ClosingSummary(long seq, string mac) => "seq=" + seq.ToString(CultureInfo.InvariantCulture) + " mac=" + mac;
+
     // ---- opening --------------------------------------------------------------------------------
 
-    private static bool IsLegacy(string path)
+    private bool TryLoadKey(out List<Note> notes)
     {
-        if (!File.Exists(path))
+        notes = [];
+        AuditKey? key;
+        try
+        {
+            key = _keys.Load(_folder, create: true);
+        }
+        catch (KeyLockedException)
         {
             return false;
         }
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        foreach (byte[] line in Lines(fs))
+        _key = key!.Key.ToArray();
+        KeyProtection = key.Protection;
+        if (key.Created && (File.Exists(FilePath) || RotatedFiles(_folder).Count > 0))
         {
-            if (line.Length == 0)
+            // Entries exist but their key is gone: they cannot be checked any more. Keep them aside.
+            SetAside("unverifiable", notes, "the audit key was missing; a new key was made");
+        }
+        return true;
+    }
+
+    private void OpenLockedSegment()
+    {
+        string name = "audit.locked-" + DateTime.UtcNow.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture) + "-"
+            + Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + ".rec";
+        _lockedWriter = RecordWriter.Create(_files.Ring, Path.Combine(_folder, name), Kind, LockedName);
+        _lockedSeq = 0;
+        AppLog.Warn("audit", "the key-encryption key is locked: audit entries go to a write-only segment until it is back");
+    }
+
+    private void StartChain(List<Note> notes)
+    {
+        Resume(notes);
+        foreach (Note n in notes)
+        {
+            WriteEntry(n.Event, n.Outcome, n.Data, n.Reason);
+        }
+        JoinLockedSegments();
+    }
+
+    private void JoinLockedSegments()
+    {
+        foreach (string f in Directory.GetFiles(_folder, "audit.locked-*.rec").Where(f => !f.EndsWith(".joined.rec", StringComparison.Ordinal)
+            && !f.EndsWith(".unjoinable.rec", StringComparison.Ordinal)).OrderBy(f => f, StringComparer.Ordinal))
+        {
+            if (_lockedWriter is not null && string.Equals(f, _lockedWriter.FilePath, StringComparison.Ordinal))
             {
                 continue;
             }
-            // The first line of the earlier format is a JSON object with "prev" and no "mac".
-            if (SplitMac(line, out _, out _))
-            {
-                return false;
-            }
+            string file = Path.GetFileName(f);
+            RecordFileContent c;
             try
             {
-                using var doc = JsonDocument.Parse(line);
-                return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("prev", out _)
-                    && !doc.RootElement.TryGetProperty("mac", out _);
+                c = RecordReader.Read(_files.Ring, f, Kind, LockedName);
             }
-            catch (JsonException)
+            catch (CryptographicException e)
             {
-                return false;
+                string unjoinable = f[..^4] + ".unjoinable.rec";
+                File.Move(f, unjoinable);
+                WriteEntry(SecurityAlert, AuditOutcome.Failure, new Dictionary<string, string> { ["kind"] = "audit-locked-segment-damaged", ["file"] = Path.GetFileName(unjoinable) },
+                    "a segment written while the key was locked cannot be opened (" + e.Message + ")");
+                continue;
             }
+            string joined = f[..^4] + ".joined.rec";
+            WriteEntry(LockedSegmentEvent, c.End is RecordFileEnd.Damaged ? AuditOutcome.Failure : AuditOutcome.Success, new Dictionary<string, string>
+            {
+                ["file"] = Path.GetFileName(joined),
+                ["lines"] = c.Lines.Count.ToString(CultureInfo.InvariantCulture),
+                ["sha256"] = SegmentSha(c.Lines),
+                ["end"] = c.End.ToString(),
+            }, c.Problem);
+            File.Move(f, joined);
+            AppLog.Info("audit", "a segment written while the key was locked was signed into the audit chain (" + file + ")");
         }
-        return false;
     }
 
-    private void SetAside(string what, List<(string, string, Dictionary<string, string>, string?)> notes, string? reason)
+    private static string SegmentSha(IReadOnlyList<string> lines) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", lines))));
+
+    private void SetAside(string what, List<Note> notes, string? reason)
     {
         string stamp = DateTime.UtcNow.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture);
         var files = new List<string>(RotatedFiles(_folder));
@@ -407,99 +520,174 @@ public sealed class AuditLog : IDisposable
         }
         foreach (string f in files)
         {
-            string aside = Path.Combine(_folder, "audit." + what + "-" + stamp + "-" + Path.GetFileNameWithoutExtension(f) + ".jsonl.old");
+            string aside = Path.Combine(_folder, "audit." + what + "-" + stamp + "-" + Path.GetFileNameWithoutExtension(f) + ".rec.old");
             string sha;
             using (FileStream fs = File.OpenRead(f))
             {
                 sha = Convert.ToHexStringLower(SHA256.HashData(fs));
             }
             File.Move(f, aside);
-            notes.Add((what == "legacy" ? "audit.migrated" : SecurityAlert, what == "legacy" ? AuditOutcome.Success : AuditOutcome.Failure,
+            notes.Add(new Note(SecurityAlert, AuditOutcome.Failure,
                 new Dictionary<string, string> { ["kind"] = "audit-" + what, ["file"] = Path.GetFileName(aside), ["sha256"] = sha }, reason));
         }
         File.Delete(AnchorPath(FilePath));
     }
 
-    // Reads the anchor and the end of the newest file; repairs a torn end; records what does not add up.
-    private void Resume(List<(string Event, string Outcome, Dictionary<string, string> Data, string? Reason)> notes)
+    // Reads the anchor and the end of the trail; keeps a torn or damaged current file as a rotated one; records what does not add up.
+    private void Resume(List<Note> notes)
     {
-        (long anchorSeq, string anchorMac, bool anchorOk, bool anchorPresent) = ReadAnchor(FilePath, _key);
-        string tailFile = FilePath;
-        if (_stream.Length == 0)
+        (long anchorSeq, string anchorMac, bool anchorOk, bool anchorPresent) = ReadAnchor(_files.Ring, FilePath, _key!);
+        _ = anchorMac;
+        if (File.Exists(FilePath) && new FileInfo(FilePath).Length == 0)
         {
-            // Nothing in the current file: the chain continues from the newest rotated file, if any.
+            File.Delete(FilePath); // a crash while the file was being created: nothing was in it
+        }
+        if (File.Exists(FilePath))
+        {
+            RecordFileContent? c;
+            string? unreadable = null;
+            try
+            {
+                c = RecordReader.Read(_files.Ring, FilePath, Kind, ChainName);
+            }
+            catch (CryptographicException e)
+            {
+                c = null;
+                unreadable = e.Message;
+            }
+            if (c is null)
+            {
+                string aside = Path.Combine(_folder, "audit.damaged-" + DateTime.UtcNow.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture) + ".rec.old");
+                File.Move(FilePath, aside);
+                notes.Add(new Note(SecurityAlert, AuditOutcome.Failure, new Dictionary<string, string> { ["kind"] = "audit-damaged", ["file"] = Path.GetFileName(aside) },
+                    "the current audit file cannot be opened (" + unreadable + ")"));
+                ContinueAfterLoss(anchorSeq, anchorOk);
+                return;
+            }
+            (long seq, string mac, int unsigned) = LastSigned(c.Lines, _key!);
+            _seq = seq;
+            _prevMac = mac;
+            if (unsigned > 0 || c.End == RecordFileEnd.Damaged)
+            {
+                string name = RotatedName(seq);
+                File.Move(FilePath, Path.Combine(_folder, name));
+                _writer = RecordWriter.Create(_files.Ring, FilePath, Kind, ChainName);
+                if (anchorOk && anchorSeq > _seq)
+                {
+                    _seq = anchorSeq;
+                }
+                notes.Add(new Note(SecurityAlert, AuditOutcome.Failure, new Dictionary<string, string>
+                {
+                    ["kind"] = "audit-damaged",
+                    ["file"] = name,
+                    ["anchorSeq"] = anchorSeq.ToString(CultureInfo.InvariantCulture),
+                    ["lastSignedSeq"] = seq.ToString(CultureInfo.InvariantCulture),
+                }, "audit entries were damaged after they were written (" + (c.Problem ?? "an entry is not signed with the audit key") + ")"));
+                return;
+            }
+            if (c.End == RecordFileEnd.IncompleteLastRecord)
+            {
+                byte[] all = File.ReadAllBytes(FilePath);
+                byte[] torn = all.AsSpan((int)c.GoodBytes).ToArray();
+                string name = RotatedName(seq);
+                File.Move(FilePath, Path.Combine(_folder, name));
+                _writer = RecordWriter.Create(_files.Ring, FilePath, Kind, ChainName);
+                bool afterAnchor = !(anchorOk && anchorSeq > seq);
+                if (!afterAnchor)
+                {
+                    // The anchor knows a newer entry than the last complete one: entries were lost or damaged.
+                    _seq = anchorSeq;
+                }
+                notes.Add(new Note(afterAnchor ? RecoveredEvent : SecurityAlert, afterAnchor ? AuditOutcome.Success : AuditOutcome.Failure,
+                    new Dictionary<string, string>
+                    {
+                        ["kind"] = afterAnchor ? "torn-write" : "audit-damaged",
+                        ["file"] = name,
+                        ["tornBytes"] = torn.Length.ToString(CultureInfo.InvariantCulture),
+                        ["tornSha256"] = Convert.ToHexStringLower(SHA256.HashData(torn)),
+                        ["anchorSeq"] = anchorSeq.ToString(CultureInfo.InvariantCulture),
+                        ["lastSignedSeq"] = seq.ToString(CultureInfo.InvariantCulture),
+                    }, afterAnchor ? null : "signed audit entries were damaged after they were written"));
+                return;
+            }
+            if (c.End == RecordFileEnd.Closed)
+            {
+                // A crash between closing and renaming at rotation: finish the rotation.
+                File.Move(FilePath, Path.Combine(_folder, RotatedName(seq)));
+                _writer = RecordWriter.Create(_files.Ring, FilePath, Kind, ChainName);
+            }
+            else
+            {
+                _writer = RecordWriter.Append(_files.Ring, FilePath, Kind, ChainName);
+            }
+        }
+        else
+        {
             IReadOnlyList<string> rotated = RotatedFiles(_folder);
             if (rotated.Count == 0)
             {
+                _writer = RecordWriter.Create(_files.Ring, FilePath, Kind, ChainName);
                 if (anchorPresent && anchorOk && anchorSeq > 0)
                 {
                     _seq = anchorSeq;
                     _prevMac = s_genesis;
-                    notes.Add((SecurityAlert, AuditOutcome.Failure, Gap("audit-truncated", anchorSeq, 0), "audit entries are missing from the end of the log"));
+                    notes.Add(new Note(SecurityAlert, AuditOutcome.Failure, Gap("audit-truncated", anchorSeq, 0), "audit entries are missing from the end of the log"));
                 }
                 else if (anchorPresent && !anchorOk)
                 {
-                    notes.Add((SecurityAlert, AuditOutcome.Failure, new Dictionary<string, string> { ["kind"] = "audit-anchor-invalid" }, "the audit anchor is not signed with the audit key"));
+                    notes.Add(new Note(SecurityAlert, AuditOutcome.Failure, new Dictionary<string, string> { ["kind"] = "audit-anchor-invalid" }, "the audit anchor is not signed with the audit key"));
                 }
                 return;
             }
-            tailFile = rotated[^1];
-        }
-        Tail tail = ReadTail(tailFile, _key);
-        _seq = tail.Seq;
-        _prevMac = tail.Mac;
-        if (tail.HasJunk || tail.MissingNewline)
-        {
-            if (tailFile != FilePath)
+            // Nothing current: the chain continues from the newest rotated file (a crash right after a rename).
+            try
             {
-                // A rotated file is never written again; its damage is reported, not repaired.
-                notes.Add((SecurityAlert, AuditOutcome.Failure, new Dictionary<string, string> { ["kind"] = "audit-rotated-file-damaged", ["file"] = Path.GetFileName(tailFile) },
-                    "a rotated audit file does not end with a signed line"));
+                RecordFileContent last = RecordReader.Read(_files.Ring, rotated[^1], Kind, ChainName);
+                (_seq, _prevMac, _) = LastSigned(last.Lines, _key!);
             }
-            else
+            catch (CryptographicException)
             {
-                if (tail.MissingNewline)
-                {
-                    _stream.WriteByte((byte)'\n');
-                    _stream.Flush(flushToDisk: true);
-                }
-                if (tail.HasJunk)
-                {
-                    bool afterAnchor = !(anchorOk && anchorSeq > tail.Seq);
-                    if (!afterAnchor)
-                    {
-                        // The anchor knows a newer entry than the last signed line: lines were lost or damaged.
-                        _seq = anchorSeq;
-                    }
-                    notes.Add((afterAnchor ? RecoveredEvent : SecurityAlert, afterAnchor ? AuditOutcome.Success : AuditOutcome.Failure,
-                        new Dictionary<string, string>
-                        {
-                            ["kind"] = afterAnchor ? "torn-write" : "audit-damaged",
-                            ["tornBytes"] = tail.JunkBytes.ToString(CultureInfo.InvariantCulture),
-                            ["tornSha256"] = tail.JunkSha256,
-                            ["anchorSeq"] = anchorSeq.ToString(CultureInfo.InvariantCulture),
-                            ["lastSignedSeq"] = tail.Seq.ToString(CultureInfo.InvariantCulture),
-                        }, afterAnchor ? null : "signed audit entries were damaged after they were written"));
-                    return;
-                }
+                // Reported by the full check; the anchor below still catches a gap.
             }
+            _writer = RecordWriter.Create(_files.Ring, FilePath, Kind, ChainName);
         }
         if (!anchorPresent)
         {
             if (_seq > 0)
             {
-                notes.Add((SecurityAlert, AuditOutcome.Failure, new Dictionary<string, string> { ["kind"] = "audit-anchor-missing" }, "the audit anchor file is missing"));
+                notes.Add(new Note(SecurityAlert, AuditOutcome.Failure, new Dictionary<string, string> { ["kind"] = "audit-anchor-missing" }, "the audit anchor file is missing"));
             }
         }
         else if (!anchorOk)
         {
-            notes.Add((SecurityAlert, AuditOutcome.Failure, new Dictionary<string, string> { ["kind"] = "audit-anchor-invalid" }, "the audit anchor is not signed with the audit key"));
+            notes.Add(new Note(SecurityAlert, AuditOutcome.Failure, new Dictionary<string, string> { ["kind"] = "audit-anchor-invalid" }, "the audit anchor is not signed with the audit key"));
         }
         else if (anchorSeq > _seq)
         {
-            notes.Add((SecurityAlert, AuditOutcome.Failure, Gap("audit-truncated", anchorSeq, _seq), "audit entries are missing from the end of the log"));
+            notes.Add(new Note(SecurityAlert, AuditOutcome.Failure, Gap("audit-truncated", anchorSeq, _seq), "audit entries are missing from the end of the log"));
             _seq = anchorSeq;
         }
+    }
+
+    private void ContinueAfterLoss(long anchorSeq, bool anchorOk)
+    {
+        IReadOnlyList<string> rotated = RotatedFiles(_folder);
+        if (rotated.Count > 0)
+        {
+            try
+            {
+                (_seq, _prevMac, _) = LastSigned(RecordReader.Read(_files.Ring, rotated[^1], Kind, ChainName).Lines, _key!);
+            }
+            catch (CryptographicException)
+            {
+                // The full check reports it.
+            }
+        }
+        if (anchorOk && anchorSeq > _seq)
+        {
+            _seq = anchorSeq;
+        }
+        _writer = RecordWriter.Create(_files.Ring, FilePath, Kind, ChainName);
     }
 
     private static Dictionary<string, string> Gap(string kind, long anchorSeq, long fileSeq) => new()
@@ -509,7 +697,28 @@ public sealed class AuditLog : IDisposable
         ["lastSignedSeq"] = fileSeq.ToString(CultureInfo.InvariantCulture),
     };
 
-    private static (long Seq, string Mac, bool Ok, bool Present) ReadAnchor(string logPath, byte[] key)
+    // The last signed line's sequence number and mac, and how many lines are not signed with the key.
+    private static (long Seq, string Mac, int Unsigned) LastSigned(IReadOnlyList<string> lines, byte[] key)
+    {
+        long seq = 0;
+        string mac = s_genesis;
+        int unsigned = 0;
+        foreach (string l in lines)
+        {
+            if (TryReadSigned(Encoding.UTF8.GetBytes(l), key, out long s, out _, out string m, out _, out _, out _))
+            {
+                seq = s;
+                mac = m;
+            }
+            else
+            {
+                unsigned++;
+            }
+        }
+        return (seq, mac, unsigned);
+    }
+
+    private static (long Seq, string Mac, bool Ok, bool Present) ReadAnchor(KeyRing ring, string logPath, byte[] key)
     {
         string path = AnchorPath(logPath);
         if (!File.Exists(path))
@@ -518,7 +727,8 @@ public sealed class AuditLog : IDisposable
         }
         try
         {
-            using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
+            byte[] content = Envelope.OpenWhole(ring, AnchorKind, AnchorKind, File.ReadAllBytes(path));
+            using var doc = JsonDocument.Parse(content);
             JsonElement r = doc.RootElement;
             if (r.ValueKind == JsonValueKind.Object && r.TryGetProperty("seq", out JsonElement s) && s.TryGetInt64(out long seq)
                 && r.TryGetProperty("mac", out JsonElement m) && m.ValueKind == JsonValueKind.String
@@ -530,61 +740,11 @@ public sealed class AuditLog : IDisposable
                 return (seq, mac, ok, true);
             }
         }
-        catch (Exception e) when (e is JsonException or IOException)
+        catch (Exception e) when (e is JsonException or IOException or CryptographicException)
         {
             // Reported as an invalid anchor.
         }
         return (0, s_genesis, false, true);
-    }
-
-    // HasJunk: bytes follow the last signed line. Their content (without one final line break) is what JunkBytes / JunkSha256 describe.
-    private readonly record struct Tail(long Seq, string Mac, bool HasJunk, long JunkBytes, string JunkSha256, bool MissingNewline);
-
-    // The last signed line of a file, and what follows it (a torn fragment), reading only the end.
-    private static Tail ReadTail(string path, byte[] key)
-    {
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        long length = fs.Length;
-        if (length == 0)
-        {
-            return new Tail(0, s_genesis, false, 0, "", false);
-        }
-        long window = Math.Min(length, 64 * 1024);
-        while (true)
-        {
-            var buf = new byte[window];
-            fs.Position = length - window;
-            fs.ReadExactly(buf);
-            bool missingNewline = buf[^1] != (byte)'\n';
-            // Walk the lines of the window from the end; the first one in a partial window may be cut.
-            int end = buf.Length;
-            while (end > 0)
-            {
-                int contentEnd = end > 0 && buf[end - 1] == (byte)'\n' ? end - 1 : end;
-                int start = contentEnd == 0 ? 0 : buf.AsSpan(0, contentEnd).LastIndexOf((byte)'\n') + 1;
-                bool whole = start > 0 || window == length;
-                if (whole && contentEnd > start && TryReadSigned(buf.AsSpan(start, contentEnd - start), key, out long seq, out _, out string mac, out _, out _))
-                {
-                    int junkStart = end;
-                    bool hasJunk = junkStart < buf.Length;
-                    int junkEnd = missingNewline ? buf.Length : buf.Length - 1;
-                    ReadOnlySpan<byte> junk = junkEnd > junkStart ? buf.AsSpan(junkStart, junkEnd - junkStart) : [];
-                    return new Tail(seq, mac, hasJunk, junk.Length, hasJunk ? Convert.ToHexStringLower(SHA256.HashData(junk)) : "", missingNewline);
-                }
-                if (!whole)
-                {
-                    break;
-                }
-                end = start;
-            }
-            if (window == length)
-            {
-                // No signed line at all: everything is junk.
-                ReadOnlySpan<byte> all = missingNewline ? buf : buf.AsSpan(0, buf.Length - 1);
-                return new Tail(0, s_genesis, true, all.Length, Convert.ToHexStringLower(SHA256.HashData(all)), missingNewline);
-            }
-            window = Math.Min(length, window * 4);
-        }
     }
 
     // ---- checking -------------------------------------------------------------------------------
@@ -608,10 +768,10 @@ public sealed class AuditLog : IDisposable
     }
 
     // A line signed with the key: its numbers and names. False for anything else.
-    private static bool TryReadSigned(ReadOnlySpan<byte> line, byte[] key, out long seq, out string prev, out string mac, out string eventName, out string tornSha)
+    private static bool TryReadSigned(ReadOnlySpan<byte> line, byte[] key, out long seq, out string prev, out string mac, out string eventName, out string tornSha, out string tornFile)
     {
         seq = 0;
-        prev = mac = eventName = tornSha = "";
+        prev = mac = eventName = tornSha = tornFile = "";
         if (!SplitMac(line, out ReadOnlySpan<byte> head, out ReadOnlySpan<byte> macHex))
         {
             return false;
@@ -637,10 +797,16 @@ public sealed class AuditLog : IDisposable
             }
             prev = p.GetString() ?? "";
             eventName = e.GetString() ?? "";
-            if (r.TryGetProperty("data", out JsonElement d) && d.ValueKind == JsonValueKind.Object
-                && d.TryGetProperty("tornSha256", out JsonElement t) && t.ValueKind == JsonValueKind.String)
+            if (r.TryGetProperty("data", out JsonElement d) && d.ValueKind == JsonValueKind.Object)
             {
-                tornSha = t.GetString() ?? "";
+                if (d.TryGetProperty("tornSha256", out JsonElement t) && t.ValueKind == JsonValueKind.String)
+                {
+                    tornSha = t.GetString() ?? "";
+                }
+                if (d.TryGetProperty("file", out JsonElement f) && f.ValueKind == JsonValueKind.String)
+                {
+                    tornFile = f.GetString() ?? "";
+                }
             }
         }
         catch (JsonException)
@@ -660,175 +826,219 @@ public sealed class AuditLog : IDisposable
         {
             return [];
         }
-        return [.. Directory.GetFiles(folder, "audit.*.jsonl")
-            .Where(f => Path.GetFileName(f) is { Length: 24 } n && n.AsSpan(6, 12).IndexOfAnyExceptInRange('0', '9') < 0)
+        return [.. Directory.GetFiles(folder, "audit.*.rec")
+            .Where(f => Path.GetFileName(f) is string n && n.Length >= 22 && n.AsSpan(6, 12).IndexOfAnyExceptInRange('0', '9') < 0
+                && (n.Length == 22 || (n[18..].StartsWith(".t", StringComparison.Ordinal) && n.EndsWith(".rec", StringComparison.Ordinal))))
             .OrderBy(f => Path.GetFileName(f), StringComparer.Ordinal)];
     }
 
-    /// <summary>Checks the whole trail of a log (rotated files, the current file and the anchor) with the key from the OS key store.</summary>
-    /// <param name="path">audit.jsonl.</param>
-    /// <returns>The result.</returns>
-    public static AuditVerification Verify(string path) => Verify(path, AuditKeys.OsStore);
-
-    /// <summary>Checks the whole trail of a log (rotated files, the current file and the anchor).</summary>
-    /// <param name="path">audit.jsonl.</param>
+    /// <summary>
+    /// Checks the whole trail of a log: rotated files (each closed, its closing record matching its last entry), the
+    /// current file, the anchor, and the segments written while the key was locked. Reads only; changes nothing.
+    /// </summary>
+    /// <param name="path">audit.rec.</param>
     /// <param name="keys">Key source.</param>
+    /// <param name="files">Encrypted file access.</param>
     /// <returns>The result.</returns>
-    public static AuditVerification Verify(string path, IAuditKeySource keys)
+    public static AuditVerification Verify(string path, IAuditKeySource keys, ProtectedFiles files)
     {
         ArgumentNullException.ThrowIfNull(keys);
+        ArgumentNullException.ThrowIfNull(files);
         string full = Path.GetFullPath(path);
         string folder = Path.GetDirectoryName(full) ?? ".";
-        var files = new List<string>(RotatedFiles(folder));
+        var trail = new List<string>(RotatedFiles(folder));
         if (File.Exists(full))
         {
-            files.Add(full);
+            trail.Add(full);
         }
-        bool anyBytes = files.Any(f => new FileInfo(f).Length > 0);
-        if (!anyBytes && !File.Exists(AnchorPath(full)))
+        int pending = Directory.Exists(folder) ? Directory.GetFiles(folder, "audit.locked-*.rec")
+            .Count(f => !f.EndsWith(".joined.rec", StringComparison.Ordinal) && !f.EndsWith(".unjoinable.rec", StringComparison.Ordinal)) : 0;
+        if (trail.Count == 0 && !File.Exists(AnchorPath(full)))
         {
-            return new AuditVerification(true, 0, 0, null, 0, files.Count);
+            return new AuditVerification(true, 0, 0, null, 0, 0, pending);
         }
         AuditKey? key;
         try
         {
             key = keys.Load(folder, create: false);
         }
-        catch (CryptographicException)
+        catch (Exception e) when (e is CryptographicException or KeyLockedException)
         {
             key = null;
         }
         if (key is null)
         {
-            return new AuditVerification(false, 0, 1, "the audit key is missing or unreadable", 0, files.Count);
+            return new AuditVerification(false, 0, 1, "the audit key is missing or unreadable", 0, trail.Count, pending);
         }
         byte[] keyBytes = key.Key.ToArray();
         string prev = s_genesis;
         long seq = 0;
         int n = 0, recovered = 0;
-        using var junk = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        bool inJunk = false;
-        int junkLine = 0;
-        foreach (string file in files)
+        string? tornName = null, tornHash = null;
+        var segments = new List<(string File, string Lines, string Sha)>();
+        AuditVerification Fail(int bad, string problem) => new(false, n, bad, problem, recovered, trail.Count, pending);
+        for (int i = 0; i < trail.Count; i++)
         {
-            using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            foreach (byte[] line in Lines(fs))
+            string file = trail[i];
+            bool current = i == trail.Count - 1 && string.Equals(file, full, StringComparison.Ordinal);
+            RecordFileContent c;
+            try
             {
-                if (!TryReadSigned(line, keyBytes, out long s, out string p, out string mac, out string ev, out string tornSha))
+                c = RecordReader.Read(files.Ring, file, Kind, ChainName);
+            }
+            catch (Exception e) when (e is CryptographicException or KeyLockedException)
+            {
+                return Fail(n + 1, "an audit file cannot be opened (" + e.Message + ")");
+            }
+            foreach (string line in c.Lines)
+            {
+                if (!TryReadSigned(Encoding.UTF8.GetBytes(line), keyBytes, out long s, out string p, out string mac, out string ev, out string tornSha, out string tornFile))
                 {
-                    // Not a signed line: acceptable only as a torn fragment that the next entry accounts for.
-                    if (inJunk)
-                    {
-                        junk.AppendData("\n"u8);
-                    }
-                    else
-                    {
-                        inJunk = true;
-                        junkLine = n + 1;
-                    }
-                    junk.AppendData(line);
-                    continue;
+                    return Fail(n + 1, "a line is not signed with the audit key (changed, or written by something else)");
                 }
                 n++;
-                if (inJunk)
+                if (tornName is not null)
                 {
-                    string sha = Convert.ToHexStringLower(junk.GetHashAndReset());
-                    inJunk = false;
-                    if (ev != RecoveredEvent || !string.Equals(tornSha, sha, StringComparison.Ordinal))
+                    if (ev != RecoveredEvent || !string.Equals(tornSha, tornHash, StringComparison.Ordinal) || !string.Equals(tornFile, tornName, StringComparison.Ordinal))
                     {
-                        return new AuditVerification(false, n, junkLine, "a line is not signed with the audit key (changed, or written by something else)", recovered, files.Count);
+                        return Fail(n, "an audit file ends with an incomplete record that no \"audit.recovered\" entry accounts for");
                     }
                     recovered++;
+                    tornName = null;
                 }
                 if (s != seq + 1)
                 {
-                    return new AuditVerification(false, n, n, s > seq + 1 ? "entries are missing before this line" : "the sequence numbers go backwards", recovered, files.Count);
+                    return Fail(n, s > seq + 1 ? "entries are missing before this line" : "the sequence numbers go backwards");
                 }
                 if (!string.Equals(p, prev, StringComparison.Ordinal))
                 {
-                    return new AuditVerification(false, n, n, "this line does not follow the line before it", recovered, files.Count);
+                    return Fail(n, "this line does not follow the line before it");
+                }
+                if (ev == LockedSegmentEvent)
+                {
+                    using var doc = JsonDocument.Parse(line);
+                    JsonElement d = doc.RootElement.GetProperty("data");
+                    segments.Add((d.GetProperty("file").GetString() ?? "", d.GetProperty("lines").GetString() ?? "", d.GetProperty("sha256").GetString() ?? ""));
                 }
                 seq = s;
                 prev = mac;
             }
+            switch (c.End)
+            {
+                case RecordFileEnd.Damaged:
+                    return Fail(n + 1, "audit entries were damaged (" + c.Problem + ")");
+                case RecordFileEnd.Closed when !string.Equals(c.Summary, ClosingSummary(seq, prev), StringComparison.Ordinal):
+                    return Fail(n + 1, "a rotated audit file's closing record does not match its last entry");
+                case RecordFileEnd.Open when !current:
+                    return Fail(n + 1, "entries are missing from the end of a rotated audit file (its closing record is missing)");
+                case RecordFileEnd.IncompleteLastRecord when current:
+                    return Fail(n + 1, "the log ends with an incomplete record");
+                case RecordFileEnd.IncompleteLastRecord:
+                    byte[] all = File.ReadAllBytes(file);
+                    tornName = Path.GetFileName(file);
+                    tornHash = Convert.ToHexStringLower(SHA256.HashData(all.AsSpan((int)c.GoodBytes)));
+                    break;
+                default:
+                    break;
+            }
         }
-        if (inJunk)
+        if (tornName is not null)
         {
-            return new AuditVerification(false, n, n + 1, "the log ends with an unsigned or torn line", recovered, files.Count);
+            return Fail(n + 1, "an audit file ends with an incomplete record that no \"audit.recovered\" entry accounts for");
         }
-        (long anchorSeq, string anchorMac, bool anchorOk, bool anchorPresent) = ReadAnchor(full, keyBytes);
+        (long anchorSeq, string anchorMac, bool anchorOk, bool anchorPresent) = ReadAnchor(files.Ring, full, keyBytes);
         if (!anchorPresent)
         {
-            return new AuditVerification(false, n, n + 1, "the anchor file is missing, so missing entries at the end cannot be ruled out", recovered, files.Count);
+            return Fail(n + 1, "the anchor file is missing, so missing entries at the end cannot be ruled out");
         }
         if (!anchorOk)
         {
-            return new AuditVerification(false, n, n + 1, "the anchor file is not signed with the audit key", recovered, files.Count);
+            return Fail(n + 1, "the anchor file is not signed with the audit key");
         }
         if (anchorSeq > seq)
         {
-            return new AuditVerification(false, n, n + 1, "entries are missing from the end of the log (the anchor is ahead of the last line)", recovered, files.Count);
+            return Fail(n + 1, "entries are missing from the end of the log (the anchor is ahead of the last line)");
         }
         if (anchorSeq == seq && !string.Equals(anchorMac, prev, StringComparison.Ordinal))
         {
-            return new AuditVerification(false, n, n, "the last line is not the one the anchor recorded", recovered, files.Count);
+            return Fail(n, "the last line is not the one the anchor recorded");
         }
-        return new AuditVerification(true, n, 0, null, recovered, files.Count);
-    }
-
-    // The lines of a stream as bytes (without the line break); the last one also when no line break ends it.
-    private static IEnumerable<byte[]> Lines(Stream s)
-    {
-        var line = new MemoryStream();
-        var buf = new byte[64 * 1024];
-        int read;
-        while ((read = s.Read(buf, 0, buf.Length)) > 0)
+        foreach ((string segFile, string lines, string sha) in segments)
         {
-            int start = 0;
-            for (int i = 0; i < read; i++)
+            string segPath = Path.Combine(folder, segFile);
+            if (!File.Exists(segPath))
             {
-                if (buf[i] == (byte)'\n')
+                return Fail(n, "a segment written while the key was locked is missing (" + segFile + ")");
+            }
+            try
+            {
+                RecordFileContent sc = RecordReader.Read(files.Ring, segPath, Kind, LockedName);
+                if (sc.Lines.Count.ToString(CultureInfo.InvariantCulture) != lines || SegmentSha(sc.Lines) != sha)
                 {
-                    line.Write(buf, start, i - start);
-                    yield return line.ToArray();
-                    line.SetLength(0);
-                    start = i + 1;
+                    return Fail(n, "a segment written while the key was locked was changed after it was signed into the chain (" + segFile + ")");
                 }
             }
-            line.Write(buf, start, read - start);
+            catch (Exception e) when (e is CryptographicException or KeyLockedException)
+            {
+                return Fail(n, "a segment written while the key was locked cannot be opened (" + segFile + ")");
+            }
         }
-        if (line.Length > 0)
-        {
-            yield return line.ToArray();
-        }
+        return new AuditVerification(true, n, 0, null, recovered, trail.Count, pending);
     }
 
     /// <summary>Event names of the trail in order, over rotated files and the current file (tests and the about page).</summary>
-    /// <param name="path">audit.jsonl.</param>
+    /// <param name="path">audit.rec.</param>
+    /// <param name="files">Encrypted file access.</param>
     /// <returns>Event names.</returns>
-    public static IReadOnlyList<string> ReadEvents(string path) => [.. ReadEntries(path).Select(e => e.Event)];
+    public static IReadOnlyList<string> ReadEvents(string path, ProtectedFiles files) => [.. ReadEntries(path, files).Select(e => e.Event)];
 
-    /// <summary>The parseable entries of the trail in order (no signature check; see <see cref="Verify(string)"/>).</summary>
-    /// <param name="path">audit.jsonl.</param>
+    /// <summary>The entries of the signed trail in order (no signature check; see <see cref="Verify"/>). Files that cannot be opened are skipped.</summary>
+    /// <param name="path">audit.rec.</param>
+    /// <param name="files">Encrypted file access.</param>
     /// <returns>Entries.</returns>
-    public static IReadOnlyList<AuditEntry> ReadEntries(string path)
+    public static IReadOnlyList<AuditEntry> ReadEntries(string path, ProtectedFiles files) => ReadFiles(path, files, ChainName, locked: false);
+
+    /// <summary>The entries written while the key was locked (write-only segments, signed into the chain later), in order.</summary>
+    /// <param name="path">audit.rec.</param>
+    /// <param name="files">Encrypted file access.</param>
+    /// <returns>Entries.</returns>
+    public static IReadOnlyList<AuditEntry> ReadLockedEntries(string path, ProtectedFiles files) => ReadFiles(path, files, LockedName, locked: true);
+
+    private static List<AuditEntry> ReadFiles(string path, ProtectedFiles files, string name, bool locked)
     {
+        ArgumentNullException.ThrowIfNull(files);
         string full = Path.GetFullPath(path);
-        var files = new List<string>(RotatedFiles(Path.GetDirectoryName(full) ?? "."));
-        if (File.Exists(full))
+        string folder = Path.GetDirectoryName(full) ?? ".";
+        var list = new List<string>();
+        if (locked)
         {
-            files.Add(full);
-        }
-        var list = new List<AuditEntry>();
-        foreach (string file in files)
-        {
-            using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            foreach (byte[] line in Lines(fs))
+            if (Directory.Exists(folder))
             {
-                if (line.Length == 0)
-                {
-                    continue;
-                }
+                list.AddRange(Directory.GetFiles(folder, "audit.locked-*.rec").OrderBy(f => f, StringComparer.Ordinal));
+            }
+        }
+        else
+        {
+            list.AddRange(RotatedFiles(folder));
+            if (File.Exists(full))
+            {
+                list.Add(full);
+            }
+        }
+        var entries = new List<AuditEntry>();
+        foreach (string file in list)
+        {
+            RecordFileContent c;
+            try
+            {
+                c = RecordReader.Read(files.Ring, file, Kind, name);
+            }
+            catch (Exception e) when (e is CryptographicException or KeyLockedException)
+            {
+                continue;
+            }
+            foreach (string line in c.Lines)
+            {
                 try
                 {
                     using var doc = JsonDocument.Parse(line);
@@ -841,16 +1051,16 @@ public sealed class AuditLog : IDisposable
                             data[p.Name] = p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString() ?? "" : p.Value.GetRawText();
                         }
                     }
-                    list.Add(new AuditEntry(r.TryGetProperty("seq", out JsonElement s) && s.TryGetInt64(out long seq) ? seq : 0,
+                    entries.Add(new AuditEntry(r.TryGetProperty("seq", out JsonElement s) && s.TryGetInt64(out long seq) ? seq : 0,
                         Text(r, "event"), Text(r, "outcome"), Text(r, "reason"), data));
                 }
                 catch (JsonException)
                 {
-                    // A torn fragment: not an entry.
+                    // Not an entry.
                 }
             }
         }
-        return list;
+        return entries;
     }
 
     private static string Text(JsonElement r, string name) =>
@@ -862,7 +1072,12 @@ public sealed class AuditLog : IDisposable
         lock (_gate)
         {
             _disposed = true;
-            _stream.Dispose();
+            _writer?.Dispose();
+            _lockedWriter?.Dispose();
+            if (_key is not null)
+            {
+                CryptographicOperations.ZeroMemory(_key);
+            }
         }
     }
 }

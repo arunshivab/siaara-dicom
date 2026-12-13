@@ -82,6 +82,13 @@ internal static class Program
             return await BringForwardAsync(paths, noBrowser).ConfigureAwait(false);
         }
 
+        // First start in this data folder: create the key ring and confirm the recovery key (M3 Step 1, D8).
+        if (!await FirstRunSetup.EnsureKeyRingAsync(paths, Core.Crypto.RootKeyProviders.DefaultOsStore(paths.KeyFolder, machineKey: false),
+            Console.In, Console.Out, interactive: !Console.IsInputRedirected).ConfigureAwait(false))
+        {
+            return 1;
+        }
+
         // The app is served under a random *.localhost name (host-only cookie). 127.0.0.1 only on request, or when
         // an unknown default browser would have to ask a system resolver that does not know such names.
         bool ipHost = Core.Platform.LocalhostNames.UseIpFallback(hostMode, opensBrowser: !noBrowser, appBrowserFound: BrowserLauncher.FindAppBrowser() is not null,

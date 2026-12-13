@@ -15,6 +15,11 @@ namespace Siaara.Viewer.Core.Crypto;
 /// private half is wrapped by the KEK. The ring file holds only wrapped keys and the public key; nothing in it opens
 /// data without the root provider or the recovery key. As an <see cref="IKeyProvider"/> the ring wraps files' data
 /// keys under the KEK; while the KEK is locked it can still wrap new data keys to the public key (write-only).
+/// The ring is kept twice (decided 14 Dec): the ring file and its mirror (<see cref="MirrorPath"/>), each carrying a write
+/// count. Opening uses the newest copy that reads; a copy that does not read is kept aside unchanged
+/// (&lt;name&gt;.damaged-&lt;UTC time&gt;), written again from the good copy, and reported (<see cref="CopyProblem"/>). When
+/// neither copy reads the data cannot be opened: the recovery key opens the KEK wrapped inside a ring copy, so a backup
+/// of the ring file (it holds only wrapped keys) is what brings it back.
 /// </summary>
 public sealed class KeyRing : IKeyProvider, IDisposable
 {
@@ -34,6 +39,15 @@ public sealed class KeyRing : IKeyProvider, IDisposable
         _root = root;
         _file = file;
     }
+
+    /// <summary>The mirror copy of a ring file.</summary>
+    /// <param name="path">The ring file.</param>
+    /// <returns>Its mirror.</returns>
+    public static string MirrorPath(string path) => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path)) ?? ".",
+        Path.GetFileNameWithoutExtension(path) + ".mirror" + Path.GetExtension(path));
+
+    /// <summary>What was wrong with one of the two copies when the ring was opened (in plain words), or null. The agent writes it to the audit log as <c>key.ring-copy-damaged</c> and shows a banner.</summary>
+    public string? CopyProblem { get; private set; }
 
     /// <summary>Why the ring is locked (null when it is open).</summary>
     public string? LockedReason { get; private set; }
@@ -65,7 +79,7 @@ public sealed class KeyRing : IKeyProvider, IDisposable
     /// <summary>True when a ring file exists at the path.</summary>
     /// <param name="path">The ring file.</param>
     /// <returns>True when it exists.</returns>
-    public static bool Exists(string path) => File.Exists(path);
+    public static bool Exists(string path) => File.Exists(path) || File.Exists(MirrorPath(path));
 
     /// <summary>Creates a new ring (install): a new KEK, wrapped by the root provider and the recovery key, and a new write-only key pair.</summary>
     /// <param name="path">The ring file to create (must not exist).</param>
@@ -76,7 +90,7 @@ public sealed class KeyRing : IKeyProvider, IDisposable
     {
         ArgumentNullException.ThrowIfNull(root);
         ArgumentNullException.ThrowIfNull(recovery);
-        if (File.Exists(path))
+        if (Exists(path))
         {
             throw new IOException("A key ring already exists; it is never overwritten.");
         }
@@ -124,8 +138,8 @@ public sealed class KeyRing : IKeyProvider, IDisposable
     public static KeyRing Open(string path, IKeyProvider root)
     {
         ArgumentNullException.ThrowIfNull(root);
-        RingFile file = Load(path);
-        var ring = new KeyRing(path, root, file);
+        RingFile file = Load(path, out string? problem);
+        var ring = new KeyRing(path, root, file) { CopyProblem = problem };
         ring.TryUnlock();
         return ring;
     }
@@ -194,7 +208,7 @@ public sealed class KeyRing : IKeyProvider, IDisposable
         {
             throw new KeyLockedException("The key store chosen for the key-encryption key is not available.");
         }
-        RingFile file = Load(path);
+        RingFile file = Load(path, out _);
         byte[] kek = OpenWithRecovery(recovery, file);
         try
         {
@@ -220,7 +234,7 @@ public sealed class KeyRing : IKeyProvider, IDisposable
         ArgumentNullException.ThrowIfNull(recovery);
         try
         {
-            byte[] kek = OpenWithRecovery(recovery, Load(path));
+            byte[] kek = OpenWithRecovery(recovery, Load(path, out _));
             CryptographicOperations.ZeroMemory(kek);
             return true;
         }
@@ -455,11 +469,20 @@ public sealed class KeyRing : IKeyProvider, IDisposable
 
     private static void Save(string path, RingFile file)
     {
+        file.Generation++;
+        byte[] bytes = Serialize(file);
+        AtomicFile.WriteAllBytes(path, bytes);
+        AtomicFile.WriteAllBytes(MirrorPath(path), bytes);
+    }
+
+    private static byte[] Serialize(RingFile file)
+    {
         using var ms = new MemoryStream();
         using (var w = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true }))
         {
             w.WriteStartObject();
             w.WriteNumber("format", FormatVersion);
+            w.WriteNumber("generation", file.Generation);
             w.WriteString("kekId", file.KekId);
             w.WriteNumber("kekVersion", file.KekVersion);
             w.WriteString("rootKeyId", file.RootKeyId);
@@ -478,7 +501,76 @@ public sealed class KeyRing : IKeyProvider, IDisposable
             w.WriteEndArray();
             w.WriteEndObject();
         }
-        AtomicFile.WriteAllBytes(path, ms.ToArray());
+        return ms.ToArray();
+    }
+
+    // Reads both copies, uses the newest that reads, and puts the other copy right (keeping a damaged one aside).
+    private static RingFile Load(string path, out string? problem)
+    {
+        problem = null;
+        string mirror = MirrorPath(path);
+        (RingFile? a, string? ea) = TryLoad(path);
+        (RingFile? b, string? eb) = TryLoad(mirror);
+        if (a is null && b is null)
+        {
+            throw new CryptographicException("Both copies of the key ring are damaged or missing (" + ea + "; " + eb + "). The data cannot be opened without a copy of the key ring: restore one from a backup (the recovery key opens a ring copy; it does not replace it).");
+        }
+        RingFile best = a is null ? b! : b is null ? a : (b.Generation > a.Generation ? b : a);
+        foreach ((string p, RingFile? f, string? e) in new[] { (path, a, ea), (mirror, b, eb) })
+        {
+            if (f is not null && f.Generation == best.Generation)
+            {
+                continue;
+            }
+            if (f is null && File.Exists(p))
+            {
+                string kept = ProtectedFiles.KeepAside(p);
+                problem = (problem is null ? "" : problem + "; ") + "a copy of the key ring did not read (" + e + "); it was kept as " + Path.GetFileName(kept) + " and written again from the other copy";
+            }
+            else if (f is null)
+            {
+                problem = (problem is null ? "" : problem + "; ") + "a copy of the key ring was missing; it was written again from the other copy";
+            }
+            else
+            {
+                // An older but sound copy: a stop between the two writes. Not damage; brought up to date.
+                Logging.AppLog.Info("keys", "the key ring's two copies were one write apart; the older copy was brought up to date");
+            }
+            AtomicFile.WriteAllBytes(p, Serialize(best));
+        }
+        if (problem is not null)
+        {
+            Logging.AppLog.Warn("keys", problem);
+        }
+        return best;
+    }
+
+    /// <summary>The root provider's key id recorded in a ring (newest copy that reads; nothing is changed).</summary>
+    /// <param name="path">The ring file.</param>
+    /// <returns>The key id.</returns>
+    /// <exception cref="CryptographicException">Neither copy reads.</exception>
+    public static string RecordedRootKeyId(string path)
+    {
+        RingFile? a = TryLoad(path).File, b = TryLoad(MirrorPath(path)).File;
+        RingFile best = a is null ? b ?? throw new CryptographicException("Both copies of the key ring are damaged or missing; restore one from a backup.")
+            : b is null ? a : (b.Generation > a.Generation ? b : a);
+        return best.RootKeyId;
+    }
+
+    private static (RingFile? File, string? Error) TryLoad(string path)
+    {
+        if (!File.Exists(path))
+        {
+            return (null, "missing");
+        }
+        try
+        {
+            return (Load(path), null);
+        }
+        catch (CryptographicException e)
+        {
+            return (null, e.InnerException?.Message ?? e.Message);
+        }
     }
 
     private static RingFile Load(string path)
@@ -494,6 +586,7 @@ public sealed class KeyRing : IKeyProvider, IDisposable
             }
             var file = new RingFile
             {
+                Generation = r.TryGetProperty("generation", out JsonElement g) ? g.GetInt64() : 0,
                 KekId = r.GetProperty("kekId").GetString() ?? throw new CryptographicException("The key ring file is damaged."),
                 KekVersion = r.GetProperty("kekVersion").GetInt32(),
                 RootKeyId = r.GetProperty("rootKeyId").GetString() ?? "",
@@ -516,6 +609,8 @@ public sealed class KeyRing : IKeyProvider, IDisposable
 
     private sealed class RingFile
     {
+        public long Generation { get; set; }
+
         public string KekId { get; set; } = "";
 
         public int KekVersion { get; set; }
@@ -536,6 +631,7 @@ public sealed class KeyRing : IKeyProvider, IDisposable
         {
             var c = new RingFile
             {
+                Generation = Generation,
                 KekId = KekId,
                 KekVersion = KekVersion,
                 RootKeyId = RootKeyId,

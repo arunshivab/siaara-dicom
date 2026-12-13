@@ -219,7 +219,8 @@ public sealed class WindowsKeyStoreProvider : IKeyProvider
 /// <summary>
 /// Root provider for macOS: a random 32-byte wrapping key kept as a generic-password item in the keychain the running
 /// account uses (service "in.sthraas.siaara.agent.kek"), through Security.framework (our own LibraryImport code,
-/// already used for the audit key). See the Step 1 note on daemons: a non-root daemon cannot write the System keychain.
+/// already used for the audit key). Used in per-user mode; the macOS service uses a key file until the app is signed
+/// (decided 14 Dec).
 /// </summary>
 [SupportedOSPlatform("macos")]
 public sealed class MacKeychainProvider : IKeyProvider
@@ -355,20 +356,24 @@ public static class RootKeyProviders
     public const string KeyName = "SiaaraAgentKek";
 
     /// <summary>
-    /// The OS key store default for a new install (D7, K1): Windows TPM, else Windows data protection; macOS keychain;
-    /// Linux the systemd encrypted credential when the service was started with one, else an owner-only key file in
-    /// the agent's key folder.
+    /// The OS key store default for a new install (D7, K1): Windows TPM, else Windows data protection; macOS: the
+    /// user's keychain in per-user mode, and in service mode an owner-only key file owned by <c>_siaara</c> (decided
+    /// 14 Dec: a non-root daemon cannot write the System keychain, and an unsigned program loses its keychain access at
+    /// each update; the keychain comes back for the service once the Apple signing certificate is bought); Linux the
+    /// systemd encrypted credential when the service was started with one, else an owner-only key file in the agent's
+    /// key folder.
     /// </summary>
     /// <param name="keyFolder">The agent's owner-only key folder (for the key-file form).</param>
     /// <param name="machineKey">Windows: create the TPM key as a machine key (install as administrator).</param>
+    /// <param name="serviceMode">True for the system service (macOS then uses the key file).</param>
     /// <returns>The provider.</returns>
-    public static IKeyProvider DefaultOsStore(string keyFolder, bool machineKey)
+    public static IKeyProvider DefaultOsStore(string keyFolder, bool machineKey, bool serviceMode = false)
     {
         if (OperatingSystem.IsWindows())
         {
             return (IKeyProvider?)WindowsKeyStoreProvider.TryTpm(KeyName, machineKey) ?? WindowsKeyStoreProvider.Dpapi();
         }
-        if (OperatingSystem.IsMacOS())
+        if (OperatingSystem.IsMacOS() && !serviceMode)
         {
             return MacKeychainProvider.Create(KeyName);
         }

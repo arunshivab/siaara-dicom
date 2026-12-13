@@ -341,13 +341,13 @@ internal static class ViewerFeatureTests
                 s.ReportExport("clipboard", false, "NotAllowedError <script>");
             }
             env.Audit.Dispose();
-            string[] lines = File.ReadAllLines(env.Paths.AuditFile);
+            string[] lines = TestKeys.AuditLines(env.Paths.AuditFile);
             string[] exports = [.. lines.Where(l => l.Contains("\"image.export\"", StringComparison.Ordinal))];
             T.Eq(exports.Length, 2);
             T.Check(exports[0].Contains("\"outcome\":\"" + AuditOutcome.Success + "\"", StringComparison.Ordinal));
             T.Check(exports[1].Contains("\"outcome\":\"" + AuditOutcome.Failure + "\"", StringComparison.Ordinal));
             T.Check(exports[1].Contains("\"reason\":\"NotAllowedErrorscript\"", StringComparison.Ordinal));
-            T.Check(AuditLog.Verify(env.Paths.AuditFile, AuditKeys.KeyFile).IsIntact);
+            T.Check(TestKeys.Verify(env.Paths.AuditFile).IsIntact);
         });
     }
 }

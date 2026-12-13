@@ -270,7 +270,7 @@ internal static class RobustnessTests
                 }
                 T.Check(threw);
             }
-            string[] lines = File.ReadAllLines(Path.Combine(data, "audit", "audit.jsonl"));
+            string[] lines = TestKeys.AuditText(Path.Combine(data, "audit", "audit.rec")).Split('\n');
             // Each delete: the intent first, then its outcome.
             string[] all = [.. lines.Where(l => l.Contains("\"study.delete\"", StringComparison.Ordinal))];
             T.Eq(all.Length, 4);
@@ -279,7 +279,7 @@ internal static class RobustnessTests
             T.Check(deletes[0].Contains("\"outcome\":\"success\"", StringComparison.Ordinal));
             T.Check(deletes[1].Contains("\"outcome\":\"failure\"", StringComparison.Ordinal) && deletes[1].Contains("\"reason\":", StringComparison.Ordinal));
             T.Check(lines.All(l => l.Contains("\"outcome\":", StringComparison.Ordinal)));
-            T.Check(AuditLog.Verify(Path.Combine(data, "audit", "audit.jsonl"), AuditKeys.KeyFile).IsIntact);
+            T.Check(TestKeys.Verify(Path.Combine(data, "audit", "audit.rec")).IsIntact);
         });
     }
 }

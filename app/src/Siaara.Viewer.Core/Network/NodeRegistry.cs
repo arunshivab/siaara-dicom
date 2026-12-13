@@ -40,7 +40,7 @@ public sealed class NodeValidationException : Exception
 public sealed record NodeTestResult(bool Ok, string Message);
 
 /// <summary>
-/// The network nodes and our receiver's settings. They live in settings.json (written atomically by
+/// The network nodes and our receiver's settings. They live in the settings file (written atomically by
 /// <see cref="SettingsStore"/>); passwords and tokens live only in the <see cref="ISecretStore"/> under
 /// "&lt;node id&gt;.password" (Basic password or Bearer token) and "&lt;node id&gt;.tls" (PKCS#12 password; "scp.tls" for
 /// our receiver). Every change is validated first and audited as node.change / scp.settings without secrets.

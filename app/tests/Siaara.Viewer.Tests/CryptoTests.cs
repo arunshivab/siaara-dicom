@@ -9,24 +9,6 @@ namespace Siaara.Viewer.Tests;
 /// <summary>M3 Step 1, section 3: envelope format, key ring, write-only fall-back, recovery key, rotation (Rule-5 list section 6).</summary>
 internal static class CryptoTests
 {
-    /// <summary>A root provider that can be switched off, to stand in for a TPM or vault that is not reachable.</summary>
-    private sealed class SwitchableRoot(IKeyProvider inner) : IKeyProvider
-    {
-        public bool On { get; set; } = true;
-
-        public string KeyId => inner.KeyId;
-
-        public bool IsAvailable => On && inner.IsAvailable;
-
-        public ReadOnlyMemory<byte> PublicWrapKey => ReadOnlyMemory<byte>.Empty;
-
-        public byte[] Wrap(ReadOnlySpan<byte> key, ReadOnlySpan<byte> context) => On ? inner.Wrap(key, context) : throw new KeyLockedException();
-
-        public byte[] Unwrap(ReadOnlySpan<byte> wrapped, ReadOnlySpan<byte> context) => On ? inner.Unwrap(wrapped, context) : throw new KeyLockedException();
-
-        public byte[] Rewrap(ReadOnlySpan<byte> wrapped, ReadOnlySpan<byte> context) => On ? inner.Rewrap(wrapped, context) : throw new KeyLockedException();
-    }
-
     private static T2 Throws<T2>(Action a) where T2 : Exception
     {
         try
@@ -316,6 +298,7 @@ internal static class CryptoTests
                 Throws<CryptographicException>(() => KeyRing.Open(ringPath, root).Dispose());
             }
             File.WriteAllText(ringPath, "{ not json");
+            File.WriteAllText(KeyRing.MirrorPath(ringPath), "{ not json");
             Throws<CryptographicException>(() => KeyRing.Open(ringPath, root).Dispose());
         });
 
@@ -377,6 +360,68 @@ internal static class CryptoTests
             {
                 cleanup();
             }
+        });
+
+        T.Case("crypto: the key ring is kept twice; a damaged or missing copy is kept aside, written again from the other and reported; both copies gone, the ring cannot be opened", () =>
+        {
+            string dir = T.NewTempDir("env-mirror");
+            using RecoveryKey rk = RecoveryKey.Create();
+            string ringPath = Path.Combine(dir, "keyring.json"), mirror = KeyRing.MirrorPath(ringPath);
+            KeyFileProvider root = KeyFileProvider.Create(Path.Combine(dir, "root.key"));
+            byte[] file;
+            using (KeyRing ring = KeyRing.Create(ringPath, root, rk))
+            {
+                file = Envelope.SealWhole(ring, "nodes", "nodes", Encoding.UTF8.GetBytes("pacs-1"));
+            }
+            T.Eq(Path.GetFileName(mirror), "keyring.mirror.json");
+            T.Check(File.ReadAllBytes(ringPath).AsSpan().SequenceEqual(File.ReadAllBytes(mirror)));
+            using (KeyRing clean = KeyRing.Open(ringPath, root))
+            {
+                T.Check(clean.CopyProblem is null);
+            }
+
+            // One copy damaged: the other opens the data; the damaged one is kept as it was and written again.
+            byte[] damaged = Encoding.UTF8.GetBytes("{ damaged");
+            File.WriteAllBytes(ringPath, damaged);
+            using (KeyRing r = KeyRing.Open(ringPath, root))
+            {
+                T.Check(r.IsAvailable);
+                T.Check(r.CopyProblem is not null && r.CopyProblem.Contains("did not read", StringComparison.Ordinal));
+                T.Eq(Encoding.UTF8.GetString(Envelope.OpenWhole(r, "nodes", "nodes", file)), "pacs-1");
+            }
+            string kept = Directory.GetFiles(dir, "keyring.json.damaged-*").Single();
+            T.Check(File.ReadAllBytes(kept).AsSpan().SequenceEqual(damaged));
+            T.Check(File.ReadAllBytes(ringPath).AsSpan().SequenceEqual(File.ReadAllBytes(mirror)));
+
+            // The mirror missing: written again, reported.
+            File.Delete(mirror);
+            T.Check(KeyRing.Exists(ringPath));
+            using (KeyRing r = KeyRing.Open(ringPath, root))
+            {
+                T.Check(r.CopyProblem is not null && r.CopyProblem.Contains("missing", StringComparison.Ordinal));
+            }
+            T.Check(File.Exists(mirror));
+
+            // A stop between the two writes (the copies one write apart): the newer is used, no alarm.
+            string older = File.ReadAllText(mirror);
+            using (KeyRing r = KeyRing.Open(ringPath, root))
+            {
+                r.BeginRotation(rk);
+                r.FinishRotation();
+            }
+            File.WriteAllText(mirror, older);
+            using (KeyRing r = KeyRing.Open(ringPath, root))
+            {
+                T.Check(r.CopyProblem is null);
+                T.Eq(r.KekVersion, 2);
+            }
+            T.Check(File.ReadAllBytes(ringPath).AsSpan().SequenceEqual(File.ReadAllBytes(mirror)));
+
+            // Both copies gone: the ring cannot be opened; the recovery key opens a ring copy, so a backup of one is needed.
+            File.WriteAllText(ringPath, "x");
+            File.WriteAllText(mirror, "y");
+            Throws<CryptographicException>(() => KeyRing.Open(ringPath, root).Dispose());
+            Throws<IOException>(() => KeyRing.Create(ringPath, root, rk).Dispose()); // never overwritten
         });
 
         T.Case("crypto: passphrase provider (attended set-ups): locked until given; a wrong passphrase does not open the ring", () =>

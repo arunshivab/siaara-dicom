@@ -7,19 +7,41 @@ using Siaara.Viewer.Core.Viewing;
 
 namespace Siaara.Viewer.Core.Settings;
 
-/// <summary>Loads and saves <see cref="UserPrefs"/> as JSON with atomic writes.</summary>
+/// <summary>
+/// Loads and saves <see cref="UserPrefs"/> (the settings, network nodes included) as JSON in the envelope format
+/// (M3 Step 1, B20), atomically, keeping one previous good copy to roll back to (D9).
+/// </summary>
 public sealed class SettingsStore
 {
+    /// <summary>File kind in the envelope format.</summary>
+    public const string Kind = "settings";
+
     private readonly Lock _gate = new();
+    private readonly Crypto.ProtectedFiles _files;
     private UserPrefs _current;
 
-    /// <summary>Loads the file (defaults when missing; an unreadable file is kept aside as .corrupt-*).</summary>
-    /// <param name="path">settings.json.</param>
-    public SettingsStore(string path)
+    /// <summary>
+    /// Loads the file: defaults when missing; a damaged file is kept aside and reported, and the previous good copy is
+    /// used (D9); content that opens but is not settings JSON is kept aside as .corrupt-* and defaults used.
+    /// </summary>
+    /// <param name="path">settings.enc.</param>
+    /// <param name="files">Encrypted file access.</param>
+    /// <param name="name">Logical name bound into the file (per user in the agent, B17).</param>
+    /// <param name="previousCopies">Previous good copies kept (D9 default 1; an option).</param>
+    public SettingsStore(string path, Crypto.ProtectedFiles files, string name = "settings", int previousCopies = 1)
     {
         FilePath = path;
-        _current = Load(path);
+        _files = files ?? throw new ArgumentNullException(nameof(files));
+        Name = name;
+        PreviousCopies = Math.Max(0, previousCopies);
+        _current = Load(path, files, name, PreviousCopies);
     }
+
+    /// <summary>Logical name of the file.</summary>
+    public string Name { get; }
+
+    /// <summary>Previous good copies kept (D9).</summary>
+    public int PreviousCopies { get; }
 
     /// <summary>The settings file.</summary>
     public string FilePath { get; }
@@ -48,7 +70,7 @@ public sealed class SettingsStore
         {
             UserPrefs copy = Clone(_current);
             change(copy);
-            Save(FilePath, copy);
+            _files.Write(FilePath, Kind, Name, Serialize(copy), PreviousCopies);
             _current = copy;
         }
         Changed?.Invoke(this, EventArgs.Empty);
@@ -59,18 +81,30 @@ public sealed class SettingsStore
     /// <returns>UTF-8 JSON.</returns>
     public static byte[] Serialize(UserPrefs prefs) => JsonSerializer.SerializeToUtf8Bytes(prefs, SettingsJsonContext.Default.UserPrefs);
 
-    /// <summary>Writes settings atomically.</summary>
+    /// <summary>Writes settings (encrypted, atomically, keeping the previous copies).</summary>
     /// <param name="path">File.</param>
+    /// <param name="files">Encrypted file access.</param>
     /// <param name="prefs">Settings.</param>
-    public static void Save(string path, UserPrefs prefs) => AtomicFile.WriteAllBytes(path, Serialize(prefs));
+    /// <param name="name">Logical name.</param>
+    /// <param name="previousCopies">Previous copies kept.</param>
+    public static void Save(string path, Crypto.ProtectedFiles files, UserPrefs prefs, string name = "settings", int previousCopies = 1)
+    {
+        ArgumentNullException.ThrowIfNull(files);
+        files.Write(path, Kind, name, Serialize(prefs), previousCopies);
+    }
 
     /// <summary>Reads settings, filling defaults.</summary>
     /// <param name="path">File.</param>
+    /// <param name="files">Encrypted file access.</param>
+    /// <param name="name">Logical name.</param>
+    /// <param name="previousCopies">Previous copies kept.</param>
     /// <returns>Settings.</returns>
-    public static UserPrefs Load(string path)
+    public static UserPrefs Load(string path, Crypto.ProtectedFiles files, string name = "settings", int previousCopies = 1)
     {
+        ArgumentNullException.ThrowIfNull(files);
         UserPrefs p;
-        if (!File.Exists(path))
+        byte[]? content = files.Read(path, Kind, name, previousCopies);
+        if (content is null)
         {
             p = new UserPrefs();
         }
@@ -78,12 +112,15 @@ public sealed class SettingsStore
         {
             try
             {
-                p = JsonSerializer.Deserialize(File.ReadAllBytes(path), SettingsJsonContext.Default.UserPrefs) ?? new UserPrefs();
+                p = JsonSerializer.Deserialize(content, SettingsJsonContext.Default.UserPrefs) ?? new UserPrefs();
             }
             catch (JsonException)
             {
                 string aside = path + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
-                File.Move(path, aside);
+                if (File.Exists(path))
+                {
+                    File.Move(path, aside);
+                }
                 AppLog.Warn("settings", "settings file unreadable; kept aside and defaults used");
                 p = new UserPrefs();
             }
@@ -92,7 +129,7 @@ public sealed class SettingsStore
         return p;
     }
 
-    /// <summary>Names (as in settings.json) of the top-level settings whose value differs between two snapshots.</summary>
+    /// <summary>Names (as in the settings JSON) of the top-level settings whose value differs between two snapshots.</summary>
     /// <param name="before">Earlier settings.</param>
     /// <param name="after">Later settings.</param>
     /// <returns>Changed names, sorted.</returns>

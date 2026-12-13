@@ -54,6 +54,13 @@
             <button class="btn" @onclick="() => _warningClosed = true">Dismiss</button>
         </div>
     }
+    @if (Rt.DamagedFilesWarning is string damaged && !_damagedClosed)
+    {
+        <div class="banner warning" role="alert">
+            <span>@damaged</span>
+            <button class="btn" @onclick="() => _damagedClosed = true">Dismiss</button>
+        </div>
+    }
 
     <main class="browser-main">
         @if (_source.Length > 0)
@@ -137,7 +144,7 @@
     private int? _exactTotal;
     private StudyRow? _selected;
     private readonly HashSet<string> _new = new(StringComparer.Ordinal);
-    private bool _importOpen, _settingsOpen, _aboutOpen, _warningClosed;
+    private bool _importOpen, _settingsOpen, _aboutOpen, _warningClosed, _damagedClosed;
     // Networking: "" is the local store, else a node id.
     private string _source = "";
     private IReadOnlyList<NodeRef> _nodes = [];

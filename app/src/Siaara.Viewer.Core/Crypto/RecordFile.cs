@@ -26,7 +26,9 @@ public enum RecordFileEnd
 /// <param name="Lines">The plain lines, in order, up to the first problem.</param>
 /// <param name="End">How the file ended.</param>
 /// <param name="Problem">The problem in plain words, or null.</param>
-public sealed record RecordFileContent(IReadOnlyList<string> Lines, RecordFileEnd End, string? Problem);
+/// <param name="GoodBytes">Bytes of the file up to the end of the last good record (where a problem starts).</param>
+/// <param name="Summary">The text of the closing record, or null.</param>
+public sealed record RecordFileContent(IReadOnlyList<string> Lines, RecordFileEnd End, string? Problem, long GoodBytes = 0, string? Summary = null);
 
 /// <summary>
 /// The append-only layout of the envelope format (M3 Step 1, A3): after the header, records of
@@ -63,6 +65,9 @@ public sealed class RecordWriter : IDisposable
     /// <summary>The file being written.</summary>
     public string FilePath => _stream.Name;
 
+    /// <summary>Current size of the file in bytes.</summary>
+    public long Length => _stream.Length;
+
     /// <summary>Number of line records written so far (the next sequence number).</summary>
     public ulong Count => _next;
 
@@ -84,7 +89,7 @@ public sealed class RecordWriter : IDisposable
             EnvelopeHeader h = Envelope.NewHeader(ring, EnvelopeLayout.Records, kind, name, dek);
             string dir = Path.GetDirectoryName(Path.GetFullPath(path)) ?? ".";
             Platform.OwnerOnly.CreateDirectory(dir);
-            FileStream fs = Platform.OwnerOnly.CreateNew(path);
+            FileStream fs = Platform.OwnerOnly.CreateNew(path, FileShare.Read); // readers may check the file while it is written
             byte[] head = h.ToBytes();
             fs.Write(head);
             fs.Flush(flushToDisk: true);
@@ -110,7 +115,7 @@ public sealed class RecordWriter : IDisposable
     public static RecordWriter Append(KeyRing ring, string path, string kind, string name)
     {
         ArgumentNullException.ThrowIfNull(ring);
-        byte[] data = File.ReadAllBytes(path);
+        byte[] data = RecordReader.ReadShared(path);
         EnvelopeHeader h = EnvelopeHeader.Parse(data);
         if (h.Layout != EnvelopeLayout.Records)
         {
@@ -201,7 +206,7 @@ public static class RecordReader
     public static RecordFileContent Read(KeyRing ring, string path, string kind, string name)
     {
         ArgumentNullException.ThrowIfNull(ring);
-        byte[] data = File.ReadAllBytes(path);
+        byte[] data = ReadShared(path);
         EnvelopeHeader h = EnvelopeHeader.Parse(data);
         if (h.Layout != EnvelopeLayout.Records)
         {
@@ -227,7 +232,7 @@ public static class RecordReader
     public static string? ClosingSummary(KeyRing ring, string path, string kind, string name)
     {
         ArgumentNullException.ThrowIfNull(ring);
-        byte[] data = File.ReadAllBytes(path);
+        byte[] data = ReadShared(path);
         EnvelopeHeader h = EnvelopeHeader.Parse(data);
         byte[] dek = Envelope.UnwrapDek(ring, h, kind, name);
         try
@@ -248,20 +253,36 @@ public static class RecordReader
         }
     }
 
+    /// <summary>Reads a whole file while another handle may be writing it (the current audit or log file).</summary>
+    /// <param name="path">The file.</param>
+    /// <returns>Its bytes.</returns>
+    public static byte[] ReadShared(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        byte[] data = new byte[fs.Length];
+        fs.ReadExactly(data);
+        return data;
+    }
+
     internal static RecordFileContent ReadBody(byte[] dek, EnvelopeHeader h, string kind, string name, byte[] data)
     {
         var lines = new List<string>();
-        (RecordFileEnd end, string? problem) = Walk(dek, h, kind, name, data, (type, text) =>
+        string? summary = null;
+        (RecordFileEnd end, string? problem, long good) = Walk(dek, h, kind, name, data, (type, text) =>
         {
             if (type == RecordWriter.Line)
             {
                 lines.Add(text);
             }
+            else
+            {
+                summary = text;
+            }
         });
-        return new RecordFileContent(lines, end, problem);
+        return new RecordFileContent(lines, end, problem, good, summary);
     }
 
-    private static (RecordFileEnd End, string? Problem) Walk(byte[] dek, EnvelopeHeader h, string kind, string name, byte[] data, Action<byte, string> onRecord)
+    private static (RecordFileEnd End, string? Problem, long GoodBytes) Walk(byte[] dek, EnvelopeHeader h, string kind, string name, byte[] data, Action<byte, string> onRecord)
     {
         using var aes = new AesGcm(dek, KeyWrap.TagBytes);
         int at = h.Length;
@@ -271,26 +292,26 @@ public static class RecordReader
         {
             if (closed)
             {
-                return (RecordFileEnd.Damaged, "data after the closing record (record " + seq + ")");
+                return (RecordFileEnd.Damaged, "data after the closing record (record " + seq + ")", at);
             }
             if (data.Length - at < 4)
             {
-                return (RecordFileEnd.IncompleteLastRecord, "the last record is incomplete (record " + seq + ")");
+                return (RecordFileEnd.IncompleteLastRecord, "the last record is incomplete (record " + seq + ")", at);
             }
             int rest = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(at, 4));
             if (rest < 1 + 8 + KeyWrap.NonceBytes + KeyWrap.TagBytes || rest > (1 << 20) + 64)
             {
-                return (RecordFileEnd.Damaged, "record " + seq + " has an impossible length");
+                return (RecordFileEnd.Damaged, "record " + seq + " has an impossible length", at);
             }
             if (data.Length - at - 4 < rest)
             {
-                return (RecordFileEnd.IncompleteLastRecord, "the last record is incomplete (record " + seq + ")");
+                return (RecordFileEnd.IncompleteLastRecord, "the last record is incomplete (record " + seq + ")", at);
             }
             byte type = data[at + 4];
             ulong got = BinaryPrimitives.ReadUInt64BigEndian(data.AsSpan(at + 5, 8));
             if (got != seq || type is not (1 or 2))
             {
-                return (RecordFileEnd.Damaged, "record " + seq + " is out of sequence or of an unknown type");
+                return (RecordFileEnd.Damaged, "record " + seq + " is out of sequence or of an unknown type", at);
             }
             int p = at + RecordWriter.Prefix;
             int ctLen = rest - 1 - 8 - KeyWrap.NonceBytes - KeyWrap.TagBytes;
@@ -302,7 +323,7 @@ public static class RecordReader
             }
             catch (AuthenticationTagMismatchException)
             {
-                return (RecordFileEnd.Damaged, "record " + seq + " failed its authentication check");
+                return (RecordFileEnd.Damaged, "record " + seq + " failed its authentication check", at);
             }
             onRecord(type, Encoding.UTF8.GetString(plain));
             CryptographicOperations.ZeroMemory(plain);
@@ -313,6 +334,6 @@ public static class RecordReader
             }
             at += 4 + rest;
         }
-        return closed ? (RecordFileEnd.Closed, null) : (RecordFileEnd.Open, null);
+        return closed ? (RecordFileEnd.Closed, null, at) : (RecordFileEnd.Open, null, at);
     }
 }
