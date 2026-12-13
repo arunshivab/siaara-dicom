@@ -15,8 +15,8 @@
 # a remote search with the Local column, series on expand, Retrieve and Send with their activity rows, and a
 # validation message.
 # Usage: browser_check.py CHROME_BINARY LAUNCH STUDY_UID OUT_DIR
-# LAUNCH is the path the host printed with --print-launch-file (preferred: the real launch page), a
-# launch URL, or @INSTANCE_FILE.
+# LAUNCH is the path `siaara-viewer --no-browser --print-launch-file --no-wait` printed (preferred: the real
+# launch page, M3 Step 1), a launch URL, or @FILE holding one.
 import base64, json, os, socket, struct, subprocess, sys, time, urllib.parse, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

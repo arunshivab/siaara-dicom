@@ -3,8 +3,8 @@
 #
 # Scripted smoke test against a running host (no browser needed). Usage:
 #   smoke.py LAUNCH_URL STUDY_UID
-# LAUNCH_URL is what --print-url printed (single use), or "@DATA_DIR/instance.url" to read the running
-# instance's current (fresh) secret from its owner-only instance file.
+# LAUNCH_URL is what `siaara-viewer --no-browser --print-url --no-wait` printed (single use, 60 s; M3 Step 1),
+# or "@FILE" to read such a URL from a file.
 # The app is served under a random <hex>.localhost name bound to 127.0.0.1. Browsers resolve such
 # names themselves; this script connects to 127.0.0.1 and sends the name in the Host header, so it
 # does not depend on the system resolver.
@@ -31,7 +31,7 @@ def request(authority, method, path, headers=None, body=None):
     return r.status, hs, data
 
 def resolve_launch(arg):
-    """A launch URL, or "@file" to read the instance file's current single-use URL."""
+    """A launch URL, or "@file" to read one from a file."""
     if arg.startswith("@"):
         with open(arg[1:], encoding="utf-8") as f:
             return f.read().strip()

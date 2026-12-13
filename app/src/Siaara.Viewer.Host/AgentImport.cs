@@ -98,28 +98,32 @@ internal sealed class AgentImport
             return AgentProtocol.Error("bad-request", "No such import (it may have been idle for more than 10 minutes).");
         }
         s.LastUse = DateTime.UtcNow;
-        using (CurrentUser.Use(s.User))
+        if (request.Type == "import.end")
         {
-            switch (request.Type)
+            using (CurrentUser.Use(s.User))
             {
-                case "import.settings":
-                    return ImportSettings(rt, s, b);
-                case "import.annotation":
-                    return ImportAnnotation(rt, s, b);
-                case "import.file.begin":
-                    return FileBegin(s, b);
-                case "import.file.chunk":
-                    return FileChunk(s, b);
-                case "import.file.end":
-                    return await FileEndAsync(rt, s, cancellationToken).ConfigureAwait(false);
-                case "import.archive":
-                    return Archive(rt, s, b);
-                case "import.end":
-                    return End(rt, s, sid, b);
-                default:
-                    return AgentProtocol.Error("unknown-message", "Unknown message.");
+                return End(rt, s, sid, b);
             }
         }
+        JsonObject answer;
+        using (CurrentUser.Use(s.User))
+        {
+            answer = request.Type switch
+            {
+                "import.settings" => ImportSettings(rt, s, b),
+                "import.annotation" => ImportAnnotation(rt, s, b),
+                "import.file.begin" => FileBegin(s, b),
+                "import.file.chunk" => FileChunk(s, b),
+                "import.file.end" => await FileEndAsync(rt, s, cancellationToken).ConfigureAwait(false),
+                "import.archive" => Archive(rt, s, b),
+                _ => AgentProtocol.Error("unknown-message", "Unknown message."),
+            };
+        }
+        if (answer["ok"]?.GetValue<bool>() != true)
+        {
+            s.Problems++; // every refused item counts once, here (the sender counts only what never reached the agent)
+        }
+        return answer;
     }
 
     private void Sweep()
@@ -156,7 +160,6 @@ internal sealed class AgentImport
         }
         catch (JsonException e)
         {
-            s.Problems++;
             return AgentProtocol.Error("failed", "The earlier settings file cannot be read: " + e.Message);
         }
         if (old is null)
@@ -210,7 +213,6 @@ internal sealed class AgentImport
         }
         catch (ArgumentException e)
         {
-            s.Problems++;
             return AgentProtocol.Error("bad-request", e.Message);
         }
         if (ok)
@@ -231,7 +233,6 @@ internal sealed class AgentImport
         long size = b["size"]?.GetValue<long>() ?? -1;
         if (size <= 0 || size > MaxInstanceBytes)
         {
-            s.Problems++;
             return AgentProtocol.Error("too-large", string.Create(CultureInfo.InvariantCulture,
                 $"An instance of {size} bytes cannot be imported this way (at most {MaxInstanceBytes / (1024 * 1024)} MiB)."));
         }
@@ -282,7 +283,6 @@ internal sealed class AgentImport
         {
             if (Convert.ToHexStringLower(SHA256.HashData(data)) != s.ExpectedSha)
             {
-                s.Problems++;
                 return AgentProtocol.Error("failed", "The instance arrived changed (its hash differs from the sender's).");
             }
             InstanceImport r;
@@ -292,8 +292,7 @@ internal sealed class AgentImport
             }
             catch (Core.Toolkit.TkException e)
             {
-                s.Problems++;
-                return AgentProtocol.Error("failed", "The store refused it: " + e.Message);
+                return AgentProtocol.Error("failed", "Not imported (not a DICOM instance, or damaged): " + e.Message);
             }
             if (r.Verified)
             {

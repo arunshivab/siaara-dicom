@@ -78,23 +78,28 @@ internal static class ImportCommand
         string session = begin["session"]!.GetValue<string>();
         int chunk = begin["chunkBytes"]!.GetValue<int>();
         long max = begin["maxInstanceBytes"]!.GetValue<long>();
-        int problems = 0;
+        int problems = 0; // only what never reached the agent (it counts what it refused)
+        string item = "";
 
         async Task<JsonObject?> Send(string type, JsonObject body)
         {
             body["type"] = type;
             body["session"] = session;
             JsonObject? r = await c.SendAsync(body).ConfigureAwait(false);
-            if (r?["ok"]?.GetValue<bool>() != true)
+            if (r is null)
             {
                 problems++;
-                await output.WriteLineAsync("  " + type + ": " + (r?["message"]?.GetValue<string>() ?? "no answer")).ConfigureAwait(false);
+            }
+            if (r?["ok"]?.GetValue<bool>() != true)
+            {
+                await output.WriteLineAsync("  " + item + ": " + (r?["message"]?.GetValue<string>() ?? "no answer")).ConfigureAwait(false);
             }
             return r;
         }
 
         if (d.SettingsFile is not null)
         {
+            item = d.SettingsFile;
             byte[] settings = await File.ReadAllBytesAsync(d.SettingsFile).ConfigureAwait(false);
             var secrets = new JsonObject();
             UserPrefs? old = null;
@@ -126,11 +131,11 @@ internal static class ImportCommand
 
         foreach (LegacyAnnotation a in d.Annotations)
         {
+            item = a.Path;
             byte[] data = await File.ReadAllBytesAsync(a.Path).ConfigureAwait(false);
             JsonObject? r = await Send("import.annotation", new JsonObject { ["key"] = a.Key, ["leaf"] = a.Leaf, ["data"] = Convert.ToBase64String(data) }).ConfigureAwait(false);
             if (r?["ok"]?.GetValue<bool>() == true && r["verified"]?.GetValue<bool>() != true)
             {
-                problems++;
                 await output.WriteLineAsync("  an annotation did not read back the same: " + a.Path).ConfigureAwait(false);
             }
         }
@@ -139,6 +144,7 @@ internal static class ImportCommand
         foreach (string file in d.InstanceFiles)
         {
             done++;
+            item = file;
             long size = new FileInfo(file).Length;
             if (size > max)
             {
@@ -167,7 +173,6 @@ internal static class ImportCommand
                 JsonObject? end = await Send("import.file.end", []).ConfigureAwait(false);
                 if (end?["ok"]?.GetValue<bool>() == true && end["verified"]?.GetValue<bool>() != true)
                 {
-                    problems++;
                     await output.WriteLineAsync("  " + file + ": " + end["problem"]?.GetValue<string>()).ConfigureAwait(false);
                 }
             }
@@ -183,6 +188,7 @@ internal static class ImportCommand
 
         foreach (string file in d.AuditFiles)
         {
+            item = file;
             byte[] data = await File.ReadAllBytesAsync(file).ConfigureAwait(false);
             if (data.Length > AgentProtocol.MaxMessageBytes / 2)
             {
