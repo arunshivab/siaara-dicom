@@ -319,6 +319,66 @@ internal static class CryptoTests
             Throws<CryptographicException>(() => KeyRing.Open(ringPath, root).Dispose());
         });
 
+        T.Case("crypto: this OS's key store (Windows TPM or data protection, macOS keychain, Linux key file) wraps the KEK; the ring reopens from its recorded key id", () =>
+        {
+            string dir = T.NewTempDir("env-os");
+            string name = "SiaaraTestKek" + Guid.NewGuid().ToString("N")[..8];
+            IKeyProvider root;
+            Action cleanup = () => { };
+            if (OperatingSystem.IsWindows())
+            {
+                WindowsKeyStoreProvider? tpm = WindowsKeyStoreProvider.TryTpm(name, machineKey: false);
+                root = (IKeyProvider?)tpm ?? WindowsKeyStoreProvider.Dpapi();
+                if (tpm is not null)
+                {
+                    cleanup = tpm.DeleteKey;
+                }
+            }
+            else if (OperatingSystem.IsMacOS())
+            {
+                MacKeychainProvider mac = MacKeychainProvider.Create(name);
+                root = mac;
+                cleanup = mac.DeleteKey;
+            }
+            else
+            {
+                root = RootKeyProviders.DefaultOsStore(dir, machineKey: false);
+            }
+            T.Note("root key store: " + root.KeyId);
+            try
+            {
+                byte[] kek = KeyWrap.NewKey(), ctx = Encoding.UTF8.GetBytes("ctx");
+                byte[] w = root.Wrap(kek, ctx);
+                T.Check(root.IsAvailable);
+                T.Check(root.Unwrap(w, ctx).AsSpan().SequenceEqual(kek));
+                T.Check(root.Unwrap(root.Rewrap(w, ctx), ctx).AsSpan().SequenceEqual(kek));
+                Throws<CryptographicException>(() => root.Unwrap(w, Encoding.UTF8.GetBytes("other")));
+                T.Check(w.AsSpan().IndexOf(kek) < 0);
+
+                using RecoveryKey rk = RecoveryKey.Create();
+                string ringPath = Path.Combine(dir, "keyring.json");
+                byte[] file;
+                using (KeyRing ring = KeyRing.Create(ringPath, root, rk))
+                {
+                    file = Envelope.SealWhole(ring, "settings", "machine", Encoding.UTF8.GetBytes("os store"));
+                }
+                IKeyProvider? again = RootKeyProviders.FromKeyId(root.KeyId, dir);
+                T.Require(again is not null);
+                T.Eq(again!.KeyId, root.KeyId);
+                using (KeyRing reopened = KeyRing.Open(ringPath, again))
+                {
+                    T.Check(reopened.IsAvailable);
+                    T.Eq(Encoding.UTF8.GetString(Envelope.OpenWhole(reopened, "settings", "machine", file)), "os store");
+                }
+                T.Check(RootKeyProviders.FromKeyId("macos-keychain:x", dir) is null || OperatingSystem.IsMacOS());
+                T.Check(RootKeyProviders.FromKeyId("windows-dpapi:x", dir) is null || OperatingSystem.IsWindows());
+            }
+            finally
+            {
+                cleanup();
+            }
+        });
+
         T.Case("crypto: passphrase provider (attended set-ups): locked until given; a wrong passphrase does not open the ring", () =>
         {
             string dir = T.NewTempDir("env-pass");
