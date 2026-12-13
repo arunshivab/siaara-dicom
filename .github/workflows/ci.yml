@@ -453,6 +453,8 @@ jobs:
           sudo cp -a "$DOTNET_ROOT"/. /usr/lib/siaara-ci-dotnet/
           sudo chown -R root:root /usr/lib/siaara-ci-dotnet && sudo chmod -R go-w /usr/lib/siaara-ci-dotnet
           sudo useradd -m siaara-outsider
+          # The runner image leaves /opt writable by others; on a real machine it is root's (the installer refuses otherwise, Q50).
+          ls -ld /opt && sudo chown root:root /opt && sudo chmod 755 /opt
           sudo DOTNET_ROOT=/usr/lib/siaara-ci-dotnet python3 app/tools/install_check.py "$RUNNER_TEMP/siaara-pub" --user "$USER" --outsider siaara-outsider
       - name: Agent log on failure (Linux)
         if: failure() && runner.os == 'Linux'

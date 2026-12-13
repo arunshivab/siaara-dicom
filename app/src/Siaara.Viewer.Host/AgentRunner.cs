@@ -317,6 +317,8 @@ internal sealed class AgentHandler(AgentState state, AgentOptions options) : IAg
     /// <summary>A launch token from the socket is single use and expires after 60 s (B15, B16).</summary>
     public static readonly TimeSpan LaunchLifetime = TimeSpan.FromSeconds(60);
 
+    private readonly AgentImport _import = new();
+
     public async Task<JsonObject> HandleAsync(AgentRequest request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -353,6 +355,9 @@ internal sealed class AgentHandler(AgentState state, AgentOptions options) : IAg
             case "set-address":
             case "jobs.cancel":
                 return v is null ? AgentProtocol.Error("data-locked", "The SIAARA data is locked: " + state.LockedReason + ".") : Admin(v, request);
+            case { } t when AgentImport.Handles(t):
+                return v is null ? AgentProtocol.Error("data-locked", "The SIAARA data is locked: " + state.LockedReason + ".")
+                    : await _import.HandleAsync(v, request, cancellationToken).ConfigureAwait(false);
             default:
                 return AgentProtocol.Error("unknown-message", "Unknown message.");
         }

@@ -210,7 +210,16 @@ internal sealed class MacInstall : IOsInstall
         }
     }
 
-    public void Stop() => OsTool.Run(Launchctl, ["bootout", "system/" + Label]);
+    public void Stop()
+    {
+        // bootout returns before launchd has finished removing the job: wait until it is gone (the agent drains, B10).
+        OsTool.Run(Launchctl, ["bootout", "system/" + Label]);
+        DateTime end = DateTime.UtcNow.AddSeconds(90);
+        while (DateTime.UtcNow < end && OsTool.Run(Launchctl, ["print", "system/" + Label]).Code == 0)
+        {
+            Thread.Sleep(250);
+        }
+    }
 
     public string? AddFirewallRule(int port, string agentPath)
     {

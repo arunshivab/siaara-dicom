@@ -175,13 +175,18 @@ public static unsafe partial class LocalAccounts
     public static CallerIdentity PipeClient(NamedPipeServerStream pipe)
     {
         ArgumentNullException.ThrowIfNull(pipe);
-        CallerIdentity? who = null;
-        pipe.RunAsClient(() =>
+        // Only the token is taken while impersonating: the client allows identification only, and looking up account
+        // names under an identification-level token fails, so the names are read after reverting.
+        WindowsIdentity? id = null;
+        pipe.RunAsClient(() => id = WindowsIdentity.GetCurrent(TokenAccessLevels.Query));
+        if (id is null)
         {
-            using WindowsIdentity id = WindowsIdentity.GetCurrent(TokenAccessLevels.Query);
-            who = FromWindowsIdentity(id);
-        });
-        return who ?? throw new IOException("The caller of the agent's pipe could not be identified.");
+            throw new IOException("The caller of the agent's pipe could not be identified.");
+        }
+        using (id)
+        {
+            return FromWindowsIdentity(id);
+        }
     }
 
     /// <summary>The identity of a Windows token: the account name and the names of its groups.</summary>

@@ -44,6 +44,13 @@ public static class AgentProtocol
     /// <summary>Messages only an Admin may send.</summary>
     public static IReadOnlySet<string> AdminMessages { get; } = new HashSet<string>(StringComparer.Ordinal) { "receiver.on", "receiver.off", "jobs.cancel", "set-address" };
 
+    /// <summary>True for a message only a SIAARA admin may send: <see cref="AdminMessages"/> and every import message but
+    /// "import.status" (D10: nothing is imported without an admin).</summary>
+    /// <param name="type">Message type.</param>
+    /// <returns>Admin only.</returns>
+    public static bool IsAdminMessage(string type) =>
+        AdminMessages.Contains(type ?? "") || (type is not null && type.StartsWith("import.", StringComparison.Ordinal) && type != "import.status");
+
     /// <summary>The service-mode socket path (Linux /run/siaara/agent.sock, macOS /var/run/siaara/agent.sock).</summary>
     /// <returns>The path.</returns>
     public static string ServiceSocketPath() => OperatingSystem.IsMacOS() ? LaunchdSockets.Path : "/run/siaara/agent.sock";
@@ -395,8 +402,10 @@ public sealed class AgentIpcServer : IAsyncDisposable
                         {
                             return LocalAccounts.PipeClient(connected);
                         }
-                        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException
+                            or System.ComponentModel.Win32Exception or SystemException)
                         {
+                            AppLog.Warn("agent", "the caller of the pipe could not be identified (" + e.GetType().Name + ": " + e.Message + ")");
                             return null; // refused as unidentified
                         }
                     }
@@ -506,7 +515,7 @@ public sealed class AgentIpcServer : IAsyncDisposable
         {
             return AgentProtocol.Error("unsupported-version", "This agent speaks protocol version " + AgentProtocol.Version + ".");
         }
-        bool admin = AgentProtocol.AdminMessages.Contains(type);
+        bool admin = AgentProtocol.IsAdminMessage(type);
         if (!admin && !AgentProtocol.UserMessages.Contains(type))
         {
             Refuse(who, "unknown-message");

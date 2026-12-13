@@ -65,6 +65,7 @@ internal static class Program
         {
             await Console.Error.WriteLineAsync("No browser could be started. Open this file in a browser on this computer within 60 seconds: " + page).ConfigureAwait(false);
         }
+        await OfferImportAsync(mine, AgentProtocol.EndpointFor(AgentMode.Service, AppPaths.ForMachine())).ConfigureAwait(false);
         if (!noWait)
         {
             // B16: the page (it holds the secret) goes after 60 s whether or not it was used; the agent refuses it then anyway.
@@ -72,6 +73,37 @@ internal static class Program
             pages.Delete(r.Secret!);
         }
         return 0;
+    }
+
+    /// <summary>
+    /// B27: when this user's data folder still holds data from an earlier version that the agent has not imported, says
+    /// so and how to import it (an admin's yes, D10). Nothing is imported or changed here.
+    /// </summary>
+    internal static async Task OfferImportAsync(AppPaths mine, string serviceEndpoint)
+    {
+        Core.Migration.LegacyData old = Core.Migration.LegacyData.Find(mine.BaseFolder);
+        if (!old.Any)
+        {
+            return;
+        }
+        try
+        {
+            AgentIpcClient c = await AgentIpcClient.ConnectAsync(serviceEndpoint, TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            await using (c.ConfigureAwait(false))
+            {
+                JsonObject? r = await c.SendAsync(new JsonObject { ["type"] = "import.status", ["folderRef"] = Core.Migration.LegacyData.FolderRef(mine.BaseFolder) }).ConfigureAwait(false);
+                if (r?["imported"]?.GetValue<bool>() == true)
+                {
+                    return;
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or TimeoutException)
+        {
+            return; // no service: nothing to import into
+        }
+        await Console.Out.WriteLineAsync("Your images and settings from an earlier SIAARA version are still in " + mine.BaseFolder
+            + ". To bring them into SIAARA, a SIAARA admin signed in as you runs: siaara-agent import (it only copies; nothing there is changed).").ConfigureAwait(false);
     }
 
     /// <summary>What the agent answered.</summary>

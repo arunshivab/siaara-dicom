@@ -50,6 +50,30 @@ public sealed class AnnotationStore
 
     private string NameOf(string sop, string leaf) => User + "/" + FolderKey(sop) + "/" + leaf;
 
+    /// <summary>
+    /// Writes an earlier version's annotation file as it is (B28: its bytes, encrypted; nothing re-written) and reads it
+    /// back: true when the stored plain content is the same bytes.
+    /// </summary>
+    /// <param name="key">The SOP folder key (<see cref="FolderKey"/>).</param>
+    /// <param name="leaf">The frame number or "calibration".</param>
+    /// <param name="json">The file's bytes.</param>
+    /// <returns>Verified.</returns>
+    public bool ImportFile(string key, string leaf, byte[] json)
+    {
+        ArgumentNullException.ThrowIfNull(json);
+        ArgumentNullException.ThrowIfNull(leaf);
+        if (key is not { Length: 64 } || !key.All(char.IsAsciiHexDigitLower)
+            || leaf != "calibration" && !(leaf.Length is > 0 and < 10 && leaf.All(char.IsAsciiDigit)))
+        {
+            throw new ArgumentException("Not an annotation file name: " + key + "/" + leaf);
+        }
+        string path = Path.Combine(_root, User, key, leaf + ".enc");
+        string name = User + "/" + key + "/" + leaf;
+        _files.Write(path, Kind, name, json);
+        byte[]? back = _files.Read(path, Kind, name);
+        return back is not null && back.AsSpan().SequenceEqual(json);
+    }
+
     // Where earlier versions kept a SOP Instance's files, or null when that name could leave the user's folder (the migration reads them).
     internal string? LegacyFolder(string sop)
     {

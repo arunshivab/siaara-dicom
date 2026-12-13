@@ -39,6 +39,25 @@ public sealed class AgentSetting
 
     /// <summary>Install type (D2a): which role groups exist.</summary>
     public Agent.InstallType InstallType { get; set; } = Agent.InstallType.Standard;
+
+    /// <summary>Earlier per-user data folders imported into this agent (B27: each is offered until imported).</summary>
+    public IList<ImportRecord> Imports { get; init; } = [];
+}
+
+/// <summary>One import of an earlier per-user data folder (B27, B28).</summary>
+public sealed class ImportRecord
+{
+    /// <summary>The OS account (its SID or uid) that imported it.</summary>
+    public string UserId { get; set; } = "";
+
+    /// <summary>The folder as a reference ("f:" and a hash of its path; paths can hold names).</summary>
+    public string FolderRef { get; set; } = "";
+
+    /// <summary>When (UTC).</summary>
+    public DateTime At { get; set; }
+
+    /// <summary>Every item was copied and checked.</summary>
+    public bool Complete { get; set; }
 }
 
 /// <summary>User settings (the settings file). No secrets are ever stored here.</summary>

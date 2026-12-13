@@ -47,6 +47,12 @@ public sealed class AppPaths
     /// <summary>Base folder.</summary>
     public string BaseFolder { get; }
 
+    /// <summary>The settings file of versions before M3 Step 1 (plain JSON; read only by the import, B27).</summary>
+    public string LegacySettingsFile => Path.Combine(BaseFolder, "settings.json");
+
+    /// <summary>The audit trail of versions before M3 Step 1 (read only by the import, B29).</summary>
+    public string LegacyAuditFile => Path.Combine(BaseFolder, "audit", "audit.jsonl");
+
     /// <summary>Default store root.</summary>
     public string DefaultStoreRoot => Path.Combine(BaseFolder, "store");
 

@@ -26,6 +26,7 @@ namespace Siaara.Viewer.Host;
 /// siaara-agent recovery-key verify|restore [--data-dir DIR] [--mode service|user]
 /// siaara-agent samples DIR [--full]
 /// siaara-agent install [--type standard|single] [--address ADDRESS|every] [--firewall yes|no] [--yes]
+/// siaara-agent import [--from FOLDER] [--yes]
 /// siaara-agent uninstall | start | stop | restart
 /// </code>
 /// Exit codes: 0 done; 1 failed; 2 toolkit library missing or of another ABI; 3 not set up; 4 written by a newer
@@ -48,7 +49,7 @@ internal static class Program
         var rest = new List<string>(args.Skip(sub is null ? 1 : 2));
         string? dataDir = null, store = null, modeText = null;
         bool verbose = false, full = false, audit = false, yes = false;
-        string? typeText = null, addressText = null, firewallText = null;
+        string? typeText = null, addressText = null, firewallText = null, fromText = null;
         var positional = new List<string>();
         for (int i = 0; i < rest.Count; i++)
         {
@@ -63,6 +64,7 @@ internal static class Program
                 case "--yes": yes = true; break;
                 case "--type" when i + 1 < rest.Count && rest[i + 1] is "standard" or "single": typeText = rest[++i]; break;
                 case "--address" when i + 1 < rest.Count: addressText = rest[++i]; break;
+                case "--from" when i + 1 < rest.Count: fromText = rest[++i]; break;
                 case "--firewall" when i + 1 < rest.Count && rest[i + 1] is "yes" or "no": firewallText = rest[++i]; break;
                 default:
                     if (rest[i].StartsWith("--", StringComparison.Ordinal))
@@ -102,6 +104,10 @@ internal static class Program
                     Firewall = firewallText switch { "yes" => true, "no" => false, _ => null },
                     AssumeDefaults = yes,
                 }, Install.Installer.ForThisOs(), Console.In, Console.Out).ConfigureAwait(false);
+            case "import":
+                return await ImportCommand.RunAsync(fromText, yes,
+                    either ? AgentProtocol.EndpointFor(AgentMode.Service, AppPaths.ForMachine()) : AgentProtocol.EndpointFor(o.Mode, o.Paths),
+                    Console.In, Console.Out).ConfigureAwait(false);
             case "uninstall":
                 return await Install.Installer.UninstallAsync(Install.Installer.ForThisOs(), Console.Out).ConfigureAwait(false);
             case "start" or "stop" or "restart":
@@ -177,6 +183,9 @@ internal static class Program
                        Install the agent as a system service (administrator / sudo). Asks for anything not given;
                        --yes takes the defaults (standard, main network card, firewall rule). The recovery key's check
                        group is always typed back. Run again on an installed computer to update the program.
+          import [--from FOLDER] [--yes]
+                       Import your data from an earlier version (default: your own data folder) into the agent. A
+                       SIAARA admin runs it as the owner of that folder. The folder is only read, never changed.
           uninstall    Remove the service, the firewall rule and empty groups. The data and its keys stay.
           start | stop | restart
                        Start, stop or restart the installed service (administrator / sudo).
