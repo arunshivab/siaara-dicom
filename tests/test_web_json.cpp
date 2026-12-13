@@ -392,12 +392,20 @@ TEST_CASE("web/dicom json character sets") {
     REQUIRE(back.is_ok());
     CHECK_EQ(back->get_string(0x00080005).value_or(""), std::string("ISO_IR 192"));  // now UTF-8
     CHECK_EQ(back->get_string(0x00100010).value_or(""), std::string("M\xC3\xBCller^J\xC3\xB6rg"));
-    // An unsupported character set: strict mode refuses, default replaces.
-    Dataset other;
-    other.put(make(0x00080005, VR::CS, "ISO_IR 144"));
-    other.put(make(0x00100010, VR::PN, "\xC8\xD2"));
+    // Every standard character set decodes as the core does (T-3): Cyrillic (ISO_IR 144).
+    Dataset cyr;
+    cyr.put(make(0x00080005, VR::CS, "ISO_IR 144"));
+    cyr.put(make(0x00100010, VR::PN, "\xC8\xD2"));
     ModelWriteOptions strict;
     strict.strict_charset = true;
+    js.clear();
+    REQUIRE(dataset_to_json(cyr, js, strict).is_ok());
+    CHECK(js.find("\xD0\xA8\xD0\xB2") != std::string::npos);  // U+0428 U+0432
+    // An unknown character set: its bytes are not characters of any declared set. Strict mode
+    // refuses, the default replaces them.
+    Dataset other;
+    other.put(make(0x00080005, VR::CS, "ISO_IR 999"));
+    other.put(make(0x00100010, VR::PN, "\xC8\xD2"));
     js.clear();
     CHECK(dataset_to_json(other, js, strict).code == Errc::Unsupported);
     js.clear();
@@ -765,4 +773,47 @@ TEST_CASE("web/dicom xml every truncation and random corruption never crash") {
             CHECK(dataset_to_xml(*d, again).is_ok());
         }
     }
+}
+
+TEST_CASE("web/dicom json and xml decode before splitting; UN re-typing only for printable ASCII") {
+    // T-3 / T-2 (testing, 3 Dec): 本 is 4B 5C in JIS X 0208, so its second byte is '\'. The
+    // value is decoded first and split after, so the name stays one value with two groups.
+    Dataset jis;
+    jis.put(make(0x00080005, VR::CS, "\\ISO 2022 IR 87"));
+    jis.put(make(0x00100010, VR::PN, std::string("Yamamoto=\x1B$B;3K\\\x1B(B", 19)));
+    std::string js;
+    REQUIRE(dataset_to_json(jis, js).is_ok());
+    CHECK(js.find("\"Ideographic\":\"\xE5\xB1\xB1\xE6\x9C\xAC\"") != std::string::npos);
+    CHECK(js.find("\"vr\":\"PN\"") != std::string::npos);
+    std::string xs;
+    REQUIRE(dataset_to_xml(jis, xs).is_ok());
+    CHECK(xs.find("\xE5\xB1\xB1\xE6\x9C\xAC") != std::string::npos);
+    CHECK(xs.find("<PersonName number=\"2\"") == std::string::npos);  // one value only
+
+    // R-245 / T-1: a UN value is re-typed to a text VR only when every byte is printable ASCII.
+    auto latin = dataset_from_json(R"({"00100010":{"vr":"UN","InlineBinary":"TfxsbGVyPUE9Qj1D"}})");  // "M\xFCller=A=B=C"
+    REQUIRE(latin.is_ok());
+    CHECK(latin->find(0x00100010)->vr == VR::UN);
+    auto esc = dataset_from_json(R"({"00100010":{"vr":"UN","InlineBinary":"GyRCOzNFRBsoQj1BPUI9Qw=="}})");  // ISO 2022, 7-bit
+    REQUIRE(esc.is_ok());
+    CHECK(esc->find(0x00100010)->vr == VR::UN);
+    auto ascii = dataset_from_json(R"({"00100010":{"vr":"UN","InlineBinary":"RG9lPUE9Qj1D"}})");  // "Doe=A=B=C"
+    REQUIRE(ascii.is_ok());
+    CHECK(ascii->find(0x00100010)->vr == VR::PN);
+
+    // R-249: file meta, command and group-length tags stay UN.
+    auto meta = dataset_from_json(R"({"00020010":{"vr":"UN","InlineBinary":"MS4yLjM0"},"00080000":{"vr":"UN","InlineBinary":"AAAAAA=="}})");
+    REQUIRE(meta.is_ok());
+    CHECK(meta->find(0x00020010)->vr == VR::UN);
+    CHECK(meta->find(0x00080000)->vr == VR::UN);
+
+    // Strict Person Name errors name the tag.
+    Dataset four;
+    four.put(make(0x00080090, VR::PN, "A=B=C=D"));
+    ModelWriteOptions strict;
+    strict.person_name_unfit = PersonNameUnfit::Error;
+    std::string out;
+    const Status st = dataset_to_json(four, out, strict);
+    CHECK(st.code == Errc::Malformed);
+    CHECK(st.message.find("(0008,0090)") != std::string::npos);
 }

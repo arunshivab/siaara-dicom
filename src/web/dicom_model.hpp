@@ -5,10 +5,12 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "charset/charset.hpp"
 #include "core/dataset.hpp"
 #include "core/status.hpp"
 #include "web/json.hpp"
@@ -93,19 +95,27 @@ struct ModelReadOptions {
 
 namespace detail {
 
-// Ascii: the default repertoire (no Specific Character Set, ISO_IR 6): a byte outside it is not
-// text of the declared character set and is written as U+FFFD - never as a guessed character
-// (as charset::get_utf8 and the path API do; the raw bytes stay available through the raw
-// accessors).
-enum class Charset : std::uint8_t { Utf8, Latin1, Other, Ascii };
+// The character set in force for a data set, as the core character-set decoder parses it
+// (T-3, Arun 13 Dec: every Specific Character Set of the standard, ISO 2022 code extensions
+// included, decodes as siaara_dataset_get_utf8 does).
+struct Charset {
+    charset::CharacterSet set;  // default repertoire unless the data set says otherwise
+};
 
-Charset charset_of(const Dataset& ds, Charset inherited, std::string& name_out);
+// The data set's own (0008,0005), else what it inherits (the enclosing data set's, or the value
+// the item carries from it), else `inherited`.
+Charset charset_of(const Dataset& ds, const Charset& inherited);
 bool vr_is_charset_text(VR vr) noexcept;
-// Splits a string value into its values (single value for LT/ST/UT/UR), trimmed per VR.
+// Splits a string value into its values (single value for LT/ST/UT/UR), trimmed per VR. Text in
+// another character set than UTF-8 or ASCII must be decoded first (decode_value): a multi-byte
+// character can contain a '\\', '^' or '=' byte.
 std::vector<std::string_view> split_values(std::string_view raw, VR vr);
-// Converts text to UTF-8. Returns false if the charset is unsupported and the text is not ASCII
-// (strict mode); otherwise replaces undecodable bytes with U+FFFD.
-bool to_utf8(std::string_view raw, Charset cs, bool strict, std::string& out);
+// Decodes a whole element value to UTF-8 with the core decoder: in the data set's character set
+// for SH, LO, ST, LT, UC, UT and PN, in the default repertoire for the other string VRs. Bytes
+// that are not characters of that set become U+FFFD; with `strict`, the function returns false
+// instead. Delimiters come out only where the bytes held real delimiters, so the result can be
+// split on '\\', '=' and '^'.
+bool decode_value(std::string_view raw, VR vr, const Charset& cs, bool strict, std::string& out);
 // DS/IS value to JSON: true if it should be a number token.
 bool number_is_safe(std::string_view v, VR vr) noexcept;
 // Shortest text that reads back to the same float / double ("NaN", "Infinity", "-Infinity" for
@@ -130,9 +140,11 @@ bool is_ascii(std::string_view s) noexcept;
 // True when every value of a PN attribute has at most max_groups component groups and each group
 // at most max_components components (0: not checked).
 bool person_name_fits(std::string_view raw, std::size_t max_groups, std::size_t max_components);
-// The dictionary VR for a UN value of `n` bytes on a standard tag (see
+// The dictionary VR for a UN value on a standard tag (see
 // ModelReadOptions::un_to_dictionary_vr), or VR::UN when there is no single fitting VR.
-VR dictionary_vr_for_un(Tag tag, std::size_t n) noexcept;
+VR dictionary_vr_for_un(Tag tag, std::span<const std::uint8_t> bytes) noexcept;
+// "(gggg,eeee)" for messages.
+std::string tag_text(Tag tag);
 // Applies the ISO_IR 192 rule of ModelReadOptions::set_utf8_charset.
 void apply_utf8_charset(Dataset& ds, bool any_non_ascii);
 // Encodes one numeric binary value (US, SS, UL, SL, SV, UV, FL, FD) from text. Appends LE bytes.

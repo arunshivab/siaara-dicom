@@ -44,9 +44,8 @@ class Encoder {
 public:
     Encoder(std::string& out, const ModelWriteOptions& opt) : out_(out), opt_(opt) {}
 
-    Status dataset(const Dataset& ds, Charset inherited, std::uint32_t depth) {
-        std::string csname;
-        const Charset cs = detail::charset_of(ds, inherited, csname);
+    Status dataset(const Dataset& ds, const Charset& inherited, std::uint32_t depth) {
+        const Charset cs = detail::charset_of(ds, inherited);
         for (const Element& e : ds.elements()) {
             if (tag_element(e.tag) == 0 || tag_group(e.tag) == 0xFFFE) continue;
             path_.push_back(e.tag);
@@ -62,13 +61,8 @@ private:
     const ModelWriteOptions& opt_;
     ElementPath path_;
 
-    Status text(std::string_view v, Charset cs, Tag tag) {
-        std::string u;
-        if (!detail::to_utf8(v, cs, opt_.strict_charset, u))
-            return Status(Errc::Unsupported, "text cannot be converted to UTF-8 from its character set", 0, tag);
-        xml::append_escaped(out_, u, false);
-        return Status::ok();
-    }
+    // `v` is UTF-8 already (decoded with detail::decode_value).
+    void text(std::string_view v) { xml::append_escaped(out_, v, false); }
 
     void value_open(std::size_t i) {
         out_.append("<Value number=\"");
@@ -76,14 +70,18 @@ private:
         out_.append("\">");
     }
 
-    Status element(const Dataset& ds, const Element& e, Charset cs, std::uint32_t depth) {
+    Status element(const Dataset& ds, const Element& e, const Charset& cs, std::uint32_t depth) {
         VR vr = e.is_encapsulated() ? VR::OB : e.vr == VR::None ? VR::UN : e.vr;
         // A PN value with a fourth component group, or a group with a sixth component, has no
         // PS3.19 A.1 form. By default it is written as UN with its exact bytes (InlineBinary);
         // strict mode refuses it.
-        if (vr == VR::PN && !detail::person_name_fits(e.value.as_chars(), 3, 5)) {
+        // Groups and components are counted after decoding (T-2): in ISO 2022 or GB18030 text a
+        // byte of a multi-byte character can be '=' or '^'.
+        if (vr == VR::PN && !e.is_encapsulated() &&
+            [&] { std::string d; (void)detail::decode_value(e.value.as_chars(), VR::PN, cs, false, d);
+                  return !detail::person_name_fits(d, 3, 5); }()) {
             if (opt_.person_name_unfit == PersonNameUnfit::Error)
-                return Status(Errc::Malformed, "PN value with more than 3 component groups or 5 components", 0, e.tag);
+                return Status(Errc::Malformed, "PN value with more than 3 component groups or 5 components in " + detail::tag_text(e.tag), 0, e.tag);
             vr = VR::UN;
         }
         out_.append("<DicomAttribute tag=\"");
@@ -108,7 +106,8 @@ private:
             const Tag creator = make_tag(tag_group(e.tag), static_cast<std::uint16_t>(tag_element(e.tag) >> 8));
             if (auto c = ds.get_raw_string(creator)) {
                 std::string u;
-                (void)detail::to_utf8(trim_value(*c, VR::LO), cs, false, u);
+                (void)detail::decode_value(*c, VR::LO, cs, false, u);
+                u = std::string(trim_value(u, VR::LO));
                 out_.append(" privateCreator=\"");
                 xml::append_escaped(out_, u, true);
                 out_.push_back('"');
@@ -121,7 +120,7 @@ private:
         return Status::ok();
     }
 
-    Status body(const Element& e, VR vr, Charset cs, std::uint32_t depth) {
+    Status body(const Element& e, VR vr, const Charset& cs, std::uint32_t depth) {
         if (vr == VR::SQ) {
             if (!e.items.empty() && depth + 1 > opt_.max_depth)
                 return Status(Errc::LimitExceeded, "sequence nesting too deep", 0, e.tag);
@@ -178,8 +177,11 @@ private:
             return Status::ok();
         }
         // As in DICOM JSON: the Specific Character Set applies to SH, LO, ST, LT, UC, UT and PN only.
-        if (!charset::vr_uses_character_set(vr)) cs = Charset::Ascii;
-        const auto values = detail::split_values(e.value.as_chars(), vr);
+        // The whole value is decoded once, then split (T-3).
+        std::string decoded;
+        if (!detail::decode_value(e.value.as_chars(), vr, cs, opt_.strict_charset, decoded))
+            return Status(Errc::Unsupported, "text cannot be converted to UTF-8 from its character set in " + detail::tag_text(e.tag), 0, e.tag);
+        const auto values = detail::split_values(decoded, vr);
         for (std::size_t i = 0; i < values.size(); ++i) {
             const auto v = values[i];
             if (v.empty()) {
@@ -193,17 +195,17 @@ private:
                 continue;
             }
             if (vr == VR::PN) {
-                if (Status st = person_name(v, i, cs, e.tag); !st) return st;
+                person_name(v, i);
                 continue;
             }
             value_open(i);
-            if (Status st = text(v, cs, e.tag); !st) return st;
+            text(v);
             out_.append("</Value>");
         }
         return Status::ok();
     }
 
-    Status person_name(std::string_view v, std::size_t index, Charset cs, Tag tag) {
+    void person_name(std::string_view v, std::size_t index) {
         std::string_view groups[3];
         std::size_t start = 0;
         for (int g = 0; g < 3; ++g) {
@@ -230,7 +232,7 @@ private:
                     out_.push_back('<');
                     out_.append(kPnComponents[c]);
                     out_.push_back('>');
-                    if (Status st = text(comp, cs, tag); !st) return st;
+                    text(comp);
                     out_.append("</");
                     out_.append(kPnComponents[c]);
                     out_.push_back('>');
@@ -243,7 +245,6 @@ private:
             out_.push_back('>');
         }
         out_.append("</PersonName>");
-        return Status::ok();
     }
 };
 
@@ -383,7 +384,7 @@ private:
                     return Status::ok();
                 }
             }
-            if (e.vr == VR::UN && opt_.un_to_dictionary_vr) e.vr = detail::dictionary_vr_for_un(e.tag, bytes.size());
+            if (e.vr == VR::UN && opt_.un_to_dictionary_vr) e.vr = detail::dictionary_vr_for_un(e.tag, bytes);
             e.value = detail::to_bytes(std::move(bytes));
             return Status::ok();
         }
@@ -506,7 +507,7 @@ Status dataset_to_xml(const Dataset& ds, std::string& out, const ModelWriteOptio
     out.append(kNamespace);
     out.append("\" xml:space=\"preserve\">");
     Encoder enc(out, opt);
-    if (Status st = enc.dataset(ds, Charset::Ascii, 0); !st) return st;
+    if (Status st = enc.dataset(ds, Charset{}, 0); !st) return st;
     out.append("</NativeDicomModel>\n");
     return Status::ok();
 }

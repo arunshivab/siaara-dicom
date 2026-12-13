@@ -79,37 +79,37 @@ bool person_name_fits(std::string_view raw, std::size_t max_groups, std::size_t 
     return true;
 }
 
-VR dictionary_vr_for_un(Tag tag, std::size_t n) noexcept {
+std::string tag_text(Tag tag) {
+    static constexpr char hex[] = "0123456789ABCDEF";
+    std::string out = "(0000,0000)";
+    for (int i = 0; i < 4; ++i) {
+        out[static_cast<std::size_t>(4 - i)] = hex[(tag >> (16 + 4 * i)) & 0xFu];
+        out[static_cast<std::size_t>(9 - i)] = hex[(tag >> (4 * i)) & 0xFu];
+    }
+    return out;
+}
+
+VR dictionary_vr_for_un(Tag tag, std::span<const std::uint8_t> bytes) noexcept {
     if (tag_is_private(tag)) return VR::UN;
+    // R-249: command (0000) and file meta (0002) groups and every group length stay UN.
+    const std::uint16_t group = static_cast<std::uint16_t>(tag >> 16);
+    if (group == 0x0000 || group == 0x0002 || (tag & 0xFFFFu) == 0) return VR::UN;
     const dict::Entry* d = dict::lookup(tag);
     if (!d || d->vr_alt != VR::None || d->vr_alt2 != VR::None) return VR::UN;
     const VR v = d->vr;
     if (v == VR::None || v == VR::UN || v == VR::SQ || !vr_is_known(v)) return VR::UN;
-    if (const std::size_t w = vr_value_size(v); w > 1 && n % w) return VR::UN;  // fixed-size values only
+    if (const std::size_t w = vr_value_size(v); w > 1 && bytes.size() % w) return VR::UN;  // fixed-size values only
+    // R-245 / T-1 (Arun, 13 Dec): a text VR only when every byte is printable ASCII (no ESC or
+    // other control byte), which reads the same in every character set; otherwise the value
+    // stays UN with its bytes, so nothing is ever re-decoded in a character set it wasn't in.
+    if (vr_is_string(v))
+        for (const std::uint8_t b : bytes)
+            if (b < 0x20 || b > 0x7E) return VR::UN;
     return v;
 }
 
-Charset charset_of(const Dataset& ds, Charset inherited, std::string& name_out) {
-    const auto raw = ds.get_raw_string(tags::SpecificCharacterSet);
-    if (!raw) return inherited;
-    const auto values = split_values(*raw, VR::CS);
-    name_out.clear();
-    for (std::size_t i = 0; i < values.size(); ++i) {
-        if (i) name_out.push_back('\\');
-        name_out.append(values[i]);
-    }
-    if (values.empty()) return Charset::Ascii;  // default repertoire
-    if (values.size() == 1) {
-        const auto v = values[0];
-        if (v.empty() || v == "ISO_IR 6" || v == "ISO 2022 IR 6") return Charset::Ascii;
-        if (v == "ISO_IR 192") return Charset::Utf8;
-        if (v == "ISO_IR 100" || v == "ISO 2022 IR 100") return Charset::Latin1;
-        return Charset::Other;
-    }
-    // Code extensions: only the trivial "ISO 2022 IR 6" combinations are handled.
-    for (const auto v : values)
-        if (!v.empty() && v != "ISO 2022 IR 6") return Charset::Other;
-    return Charset::Ascii;
+Charset charset_of(const Dataset& ds, const Charset& inherited) {
+    return Charset{charset::character_set_of(ds, &inherited.set)};
 }
 
 bool vr_is_charset_text(VR vr) noexcept {
@@ -138,26 +138,12 @@ std::vector<std::string_view> split_values(std::string_view raw, VR vr) {
     return out;
 }
 
-bool to_utf8(std::string_view raw, Charset cs, bool strict, std::string& out) {
-    switch (cs) {
-        case Charset::Utf8:
-            if (strict && !json::is_valid_utf8(raw)) return false;
-            json::append_utf8_sanitized(out, raw);
-            return true;
-        case Charset::Latin1:
-            for (char c : raw) json::append_code_point(out, static_cast<unsigned char>(c));
-            return true;
-        case Charset::Ascii:
-        case Charset::Other:
-            if (is_ascii(raw)) { out.append(raw); return true; }
-            if (strict) return false;
-            for (char c : raw) {
-                if (static_cast<unsigned char>(c) < 0x80) out.push_back(c);
-                else json::append_code_point(out, 0xFFFD);
-            }
-            return true;
-    }
-    return false;
+bool decode_value(std::string_view raw, VR vr, const Charset& cs, bool strict, std::string& out) {
+    static const charset::CharacterSet kDefault{};
+    const charset::CharacterSet& set = charset::vr_uses_character_set(vr) ? cs.set : kDefault;
+    std::size_t replaced = 0;
+    out = charset::decode(raw, set, charset::text_kind(vr), &replaced);
+    return !(strict && replaced != 0);
 }
 
 namespace {

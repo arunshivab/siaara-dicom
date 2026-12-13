@@ -34,9 +34,8 @@ class Encoder {
 public:
     Encoder(std::string& out, const ModelWriteOptions& opt) : out_(out), opt_(opt) {}
 
-    Status dataset(const Dataset& ds, Charset inherited, std::uint32_t depth) {
-        std::string csname;
-        const Charset cs = detail::charset_of(ds, inherited, csname);
+    Status dataset(const Dataset& ds, const Charset& inherited, std::uint32_t depth) {
+        const Charset cs = detail::charset_of(ds, inherited);
         out_.push_back('{');
         bool first = true;
         for (const Element& e : ds.elements()) {
@@ -60,22 +59,21 @@ private:
     const ModelWriteOptions& opt_;
     ElementPath path_;
 
-    Status text(std::string_view v, Charset cs, Tag tag) {
-        std::string u;
-        if (!detail::to_utf8(v, cs, opt_.strict_charset, u))
-            return Status(Errc::Unsupported, "text cannot be converted to UTF-8 from its character set", 0, tag);
-        json::write_string(out_, u);
-        return Status::ok();
-    }
+    // `v` is UTF-8 already (decoded with detail::decode_value).
+    void text(std::string_view v) { json::write_string(out_, v); }
 
-    Status element(const Dataset& ds, const Element& e, Charset cs, std::uint32_t depth) {
+    Status element(const Dataset& ds, const Element& e, const Charset& cs, std::uint32_t depth) {
         VR vr = e.vr == VR::None ? VR::UN : e.vr;
         if (e.is_encapsulated()) vr = VR::OB;  // PS3.5 A.4: encapsulated pixel data is OB
         // A PN value with a fourth component group has no PS3.18 F.2.2 form. By default it is
         // written as UN with its exact bytes (InlineBinary); strict mode refuses it.
-        if (vr == VR::PN && !detail::person_name_fits(e.value.as_chars(), 3, 0)) {
+        // Groups are counted after decoding (T-2): in ISO 2022 or GB18030 text a byte of a
+        // multi-byte character can be '='.
+        if (vr == VR::PN && !e.is_encapsulated() &&
+            [&] { std::string d; (void)detail::decode_value(e.value.as_chars(), VR::PN, cs, false, d);
+                  return !detail::person_name_fits(d, 3, 0); }()) {
             if (opt_.person_name_unfit == PersonNameUnfit::Error)
-                return Status(Errc::Malformed, "PN value with more than 3 component groups", 0, e.tag);
+                return Status(Errc::Malformed, "PN value with more than 3 component groups in " + detail::tag_text(e.tag), 0, e.tag);
             vr = VR::UN;
         }
         out_.append("{\"vr\":\"");
@@ -163,8 +161,11 @@ private:
         // only (PS3.5 6.1.2.2); every other string VR is in the default repertoire, so a byte
         // above 0x7F in it is not a character of any set: U+FFFD, as siaara_dataset_get_utf8 gives
         // (P3-6: JSON used to decode it with the data set's character set).
-        if (!charset::vr_uses_character_set(vr)) cs = Charset::Ascii;
-        const auto values = detail::split_values(e.value.as_chars(), vr);
+        // The whole value is decoded once, then split (T-3).
+        std::string decoded;
+        if (!detail::decode_value(e.value.as_chars(), vr, cs, opt_.strict_charset, decoded))
+            return Status(Errc::Unsupported, "text cannot be converted to UTF-8 from its character set in " + detail::tag_text(e.tag), 0, e.tag);
+        const auto values = detail::split_values(decoded, vr);
         if (!values.empty()) {
             out_.append(",\"Value\":[");
             for (std::size_t i = 0; i < values.size(); ++i) {
@@ -173,12 +174,12 @@ private:
                 if (v.empty()) {
                     out_.append("null");
                 } else if (vr == VR::PN) {
-                    if (Status st = person_name(v, cs, e.tag); !st) return st;
+                    person_name(v);
                 } else if (vr == VR::DS || vr == VR::IS) {
                     if (!opt_.numbers_as_strings && detail::number_is_safe(v, vr)) out_.append(v);
-                    else if (Status st = text(v, cs, e.tag); !st) return st;
+                    else text(v);
                 } else {
-                    if (Status st = text(v, cs, e.tag); !st) return st;
+                    text(v);
                 }
             }
             out_.push_back(']');
@@ -187,7 +188,7 @@ private:
         return Status::ok();
     }
 
-    Status person_name(std::string_view v, Charset cs, Tag tag) {
+    void person_name(std::string_view v) {
         static constexpr const char* kGroups[3] = {"Alphabetic", "Ideographic", "Phonetic"};
         std::string_view groups[3];
         std::size_t start = 0;
@@ -204,7 +205,7 @@ private:
         }
         if (!any) {
             out_.append("null");
-            return Status::ok();
+            return;
         }
         out_.push_back('{');
         bool first = true;
@@ -215,10 +216,9 @@ private:
             out_.push_back('"');
             out_.append(kGroups[g]);
             out_.append("\":");
-            if (Status st = text(groups[g], cs, tag); !st) return st;
+            text(groups[g]);
         }
         out_.push_back('}');
-        return Status::ok();
     }
 };
 
@@ -326,7 +326,7 @@ private:
                     return Status::ok();
                 }
             }
-            if (e.vr == VR::UN && opt_.un_to_dictionary_vr) e.vr = detail::dictionary_vr_for_un(e.tag, bytes.size());
+            if (e.vr == VR::UN && opt_.un_to_dictionary_vr) e.vr = detail::dictionary_vr_for_un(e.tag, bytes);
             e.value = detail::to_bytes(std::move(bytes));
             return Status::ok();
         }
@@ -420,7 +420,7 @@ private:
 
 Status dataset_to_json(const Dataset& ds, std::string& out, const ModelWriteOptions& opt) {
     Encoder enc(out, opt);
-    return enc.dataset(ds, Charset::Ascii, 0);
+    return enc.dataset(ds, Charset{}, 0);
 }
 
 Status datasets_to_json(const std::vector<const Dataset*>& sets, std::string& out, const ModelWriteOptions& opt) {
