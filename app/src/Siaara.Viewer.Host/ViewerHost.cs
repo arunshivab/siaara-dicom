@@ -40,6 +40,9 @@ internal sealed record HostOptions
     /// <summary>Peer-user check (tests replace it to act as another user); null = the one of this OS.</summary>
     public Core.Platform.IPeerUserCheck? Peers { get; init; }
 
+    /// <summary>The web page's port: null = the settings' choice (D6: 0 = random at each start).</summary>
+    public int? WebPort { get; init; }
+
     /// <summary>Secret store for node passwords; null = the encrypted store under the key ring.</summary>
     public Core.Platform.ISecretStore? Secrets { get; init; }
 }
@@ -299,7 +302,7 @@ internal static class ViewerHost
         builder.WebHost.ConfigureKestrel(k =>
         {
             // Bound to 127.0.0.1 only, whatever host name the app is served under. HTTP/1.1 only (no TLS, so no HTTP/2).
-            k.Listen(IPAddress.Loopback, 0, l => l.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1);
+            k.Listen(IPAddress.Loopback, o.WebPort ?? runtime.Settings.Current.Agent.WebPort, l => l.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1);
             k.AddServerHeader = false;
             k.Limits.MaxRequestBodySize = 1024 * 1024;
             // One user, a few windows: a browser keeps at most six connections per host, plus one socket per

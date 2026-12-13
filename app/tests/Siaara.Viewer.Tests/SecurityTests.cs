@@ -29,7 +29,7 @@ namespace Siaara.Viewer.Tests;
 
 internal static partial class SecurityTests
 {
-    private static readonly string[] ExpectedFiles = ["audit.rec", "audit.anchor", "audit.key.enc", "settings.enc", "settings.enc.prev1", "0.enc", "calibration.enc", "instance.url", "instance.lock"];
+    private static readonly string[] ExpectedFiles = ["audit.rec", "audit.anchor", "audit.key.enc", "settings.enc", "settings.enc.prev1", "0.enc", "calibration.enc"];
     private static readonly string[] EvilUids = ["..", ".", "", "../..", "..\\..", "a/../../b"];
 
     // Commands whose members all have the wrong JSON kind, and things that are not commands at all.
@@ -137,12 +137,6 @@ internal static partial class SecurityTests
                 T.Check(!File.Exists(leftFile));
                 T.Eq(Directory.GetFiles(folder).Length, 0);
 
-                // The instance file for a second start: only an address on this computer with a well-formed secret is accepted.
-                T.Check(InstanceLock.Parse(ticket.Url.AbsoluteUri) is InstanceEntry e && e.Secret == ticket.Secret && e.Endpoint == ticket.Endpoint);
-                T.Check(InstanceLock.Parse("http://evil.example:80/launch?k=" + ticket.Secret) is null);
-                T.Check(InstanceLock.Parse("http://127.0.0.1:1/launch?k=short") is null);
-                T.Check(InstanceLock.Parse("https://127.0.0.1:1/launch?k=" + ticket.Secret) is null);
-                T.Check(InstanceLock.Parse("http://127.0.0.1:1/other?k=" + ticket.Secret) is null);
             }
         });
 
@@ -446,7 +440,7 @@ internal static partial class SecurityTests
             }
         });
 
-        T.Case("files: audit, anchor, key, log, settings, annotation, instance and launch files are owner-only; a data folder others can reach gives a warning", async () =>
+        T.Case("files: audit, anchor, key, log, settings, annotation and launch files are owner-only; a data folder others can reach gives a warning", async () =>
         {
             T.Eq(OwnerOnly.DescribeMode(Mode700), null);
             T.Check(OwnerOnly.DescribeMode(Mode700 | UnixFileMode.GroupRead)!.Contains("group", StringComparison.Ordinal));
@@ -461,9 +455,6 @@ internal static partial class SecurityTests
                 v.Runtime.UpdateSettings(p => p.Theme = "dark"); // the second save keeps the first as settings.enc.prev1 (D9)
                 v.Runtime.Annotations.Save(new AnnotationDocument { SopInstanceUid = "1.2.3", Frame = 0 });
                 v.Runtime.Annotations.SaveCalibration("1.2.3", 0.5);
-                using InstanceLock? instance = InstanceLock.TryAcquire(Path.Combine(data, "instance.lock"), Path.Combine(data, "instance.url"));
-                T.Require(instance is not null);
-                instance!.KeepFresh(v.Security);
                 using var pages = new LaunchPages(Path.Combine(data, "launch"));
                 LaunchTicket t = v.Security.IssueLaunch();
                 pages.Write(t.Endpoint, t.Secret);

@@ -1,8 +1,15 @@
 // SIAARA Viewer. Copyright (c) Sthraas Intelligence Pvt Ltd.
 
+using System.Net;
 using System.Text;
 using System.Text.Json.Nodes;
 using Siaara.Viewer.Core.Agent;
+using Siaara.Viewer.Core.Audit;
+using Siaara.Viewer.Core.Crypto;
+using Siaara.Viewer.Core.Network;
+using Siaara.Viewer.Core.Settings;
+using Siaara.Viewer.Host;
+using Siaara.Viewer.Host.Os;
 
 // The test runner has no synchronization context; await-using declarations here need no ConfigureAwait.
 #pragma warning disable CA2007
@@ -36,7 +43,16 @@ internal static class AgentTests
     private static AgentIpcServer Start(string endpoint, AgentAccess access, IAgentRequestHandler handler) =>
         OperatingSystem.IsWindows() ? AgentIpcServer.StartPipe(endpoint, access, handler) : AgentIpcServer.StartUnix(endpoint, access, handler);
 
+    private static readonly string[] AgentEvents = ["agent.start", "launch.issued", "receiver.on", "receiver.set-address", "receiver.off", "agent.stop"];
+
     private static JsonObject Msg(string type) => new() { ["type"] = type };
+
+    private static int FreePort()
+    {
+        using var l = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        return ((IPEndPoint)l.LocalEndpoint).Port;
+    }
 
     public static void Register()
     {
@@ -153,6 +169,216 @@ internal static class AgentTests
                 await using AgentIpcServer server = Start(endpoint, new AgentAccess(AgentMode.Service, InstallType.Standard, me), handler);
                 T.Eq(File.GetUnixFileMode(endpoint), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.GroupWrite);
             }
+        });
+
+        T.Case("agent: a running agent answers over its socket: single-use launch tokens (60 s), status, admin receiver and address changes, all audited", async () =>
+        {
+            string data = T.NewTempDir("agent-run");
+            string endpoint = Endpoint();
+            var o = new AgentOptions { Mode = AgentMode.Foreground, DataDir = data, Endpoint = endpoint, Ring = TestKeys.Ring, MapStaticAssets = false };
+            var state = new AgentState { Mode = o.Mode };
+            using var stop = new CancellationTokenSource();
+            Task<int> run = AgentRunner.RunAsync(o, new NoLifecycle(), stop.Token, state);
+            await state.Serving.Task.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+            RunningViewer v = state.Viewer!;
+            await using (AgentIpcClient c = await AgentIpcClient.ConnectAsync(endpoint, TimeSpan.FromSeconds(5)).ConfigureAwait(false))
+            {
+                JsonObject? st = await c.SendAsync(Msg("status")).ConfigureAwait(false);
+                T.Eq(st!["state"]!.GetValue<string>(), "running");
+                T.Eq(st["receiver"]!["enabled"]!.GetValue<bool>(), false);
+                T.Eq(st["web"]!["port"]!.GetValue<int>(), v.Port);
+                JsonObject? launch = await c.SendAsync(Msg("launch")).ConfigureAwait(false);
+                T.Eq(launch!["expiresInSeconds"]!.GetValue<int>(), 60);
+                string secret = launch["secret"]!.GetValue<string>();
+                using HttpClient anon = TestHost.Client(v, cookie: false);
+                using (HttpResponseMessage ok = await TestHost.PostLaunchAsync(anon, secret).ConfigureAwait(false))
+                {
+                    T.Eq(ok.StatusCode, HttpStatusCode.OK);
+                }
+                using (HttpResponseMessage again = await TestHost.PostLaunchAsync(anon, secret).ConfigureAwait(false))
+                {
+                    T.Eq(again.StatusCode, HttpStatusCode.Forbidden); // single use
+                }
+                // The owner of a foreground agent is its admin: the receiver on (with a sender allowed), off; a wrong address refused.
+                v.Runtime.Network.Scp.Apply(new ScpSetting { Enabled = false, Port = FreePort(), AllowedCallingAes = { "MODALITY" } });
+                JsonObject? on = await c.SendAsync(Msg("receiver.on")).ConfigureAwait(false);
+                T.Check(on!["ok"]!.GetValue<bool>(), on.ToJsonString());
+                T.Check(v.Runtime.Network.Scp.BoundAddress is not null);
+                T.Eq((await c.SendAsync(new JsonObject { ["type"] = "set-address", ["address"] = "203.0.113.77" }).ConfigureAwait(false))!["error"]!.GetValue<string>(), "bad-request");
+                T.Eq((await c.SendAsync(new JsonObject { ["type"] = "set-address", ["address"] = "every" }).ConfigureAwait(false))!["ok"]!.GetValue<bool>(), true);
+                T.Eq(v.Runtime.Network.Nodes.Current.Scp.BindAddress, "");
+                T.Eq((await c.SendAsync(Msg("receiver.off")).ConfigureAwait(false))!["ok"]!.GetValue<bool>(), true);
+                T.Check(v.Runtime.Network.Scp.BoundAddress is null);
+                T.Eq((await c.SendAsync(new JsonObject { ["type"] = "jobs.cancel", ["id"] = "nope" }).ConfigureAwait(false))!["error"]!.GetValue<string>(), "bad-request");
+                JsonObject? health = await c.SendAsync(Msg("health")).ConfigureAwait(false);
+                T.Eq(health!["healthy"]!.GetValue<bool>(), true);
+            }
+            await stop.CancelAsync().ConfigureAwait(false);
+            T.Eq(await run.WaitAsync(TimeSpan.FromSeconds(60)).ConfigureAwait(false), 0);
+            T.Check(!File.Exists(endpoint) || OperatingSystem.IsWindows()); // the socket goes with the agent
+            IReadOnlyList<string> events = AuditLog.ReadEvents(Path.Combine(data, "audit", "audit.rec"), TestKeys.Files);
+            foreach (string e in AgentEvents)
+            {
+                T.Check(events.Contains(e), e);
+            }
+            T.Check(events.ToList().IndexOf("agent.stop") > events.ToList().IndexOf("receiver.off"));
+            AuditEntry launchLine = AuditLog.ReadEntries(Path.Combine(data, "audit", "audit.rec"), TestKeys.Files).First(x => x.Event == "launch.issued");
+            T.Check(launchLine.Data["user"].StartsWith("os:", StringComparison.Ordinal) && launchLine.Data["role"] == "admin");
+            T.Check(TestKeys.Verify(Path.Combine(data, "audit", "audit.rec")).IsIntact);
+        });
+
+        T.Case("agent: with the key locked at start it serves \"data locked\", writes its audit write-only, and starts fully when the key is back (B22)", async () =>
+        {
+            string dir = T.NewTempDir("agent-locked");
+            var paths = new AppPaths(Path.Combine(dir, "data"));
+            paths.EnsureCreated();
+            using RecoveryKey rk = RecoveryKey.Create();
+            var root = new SwitchableRoot(KeyFileProvider.Create(Path.Combine(dir, "root.key")));
+            KeyRing.Create(paths.KeyRingFile, root, rk).Dispose();
+            root.On = false;
+            using KeyRing ring = KeyRing.Open(paths.KeyRingFile, root);
+            T.Check(!ring.IsAvailable);
+            string endpoint = Endpoint();
+            var o = new AgentOptions { Mode = AgentMode.Foreground, DataDir = paths.BaseFolder, Endpoint = endpoint, Ring = ring, MapStaticAssets = false, UnlockRetry = TimeSpan.FromMilliseconds(200) };
+            var state = new AgentState { Mode = o.Mode };
+            using var stop = new CancellationTokenSource();
+            Task<int> run = AgentRunner.RunAsync(o, new NoLifecycle(), stop.Token, state);
+            await state.Serving.Task.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+            T.Check(state.Viewer is null);
+            await using (AgentIpcClient c = await AgentIpcClient.ConnectAsync(endpoint, TimeSpan.FromSeconds(5)).ConfigureAwait(false))
+            {
+                JsonObject? st = await c.SendAsync(Msg("status")).ConfigureAwait(false);
+                T.Eq(st!["state"]!.GetValue<string>(), "locked");
+                T.Eq((await c.SendAsync(Msg("launch")).ConfigureAwait(false))!["error"]!.GetValue<string>(), "data-locked");
+            }
+            T.Eq(Directory.GetFiles(Path.Combine(paths.BaseFolder, "audit"), "audit.locked-*.rec").Length, 1);
+            root.On = true;
+            for (int i = 0; i < 100 && state.Viewer is null; i++)
+            {
+                await Task.Delay(100).ConfigureAwait(false);
+            }
+            T.Require(state.Viewer is not null);
+            await using (AgentIpcClient c = await AgentIpcClient.ConnectAsync(endpoint, TimeSpan.FromSeconds(5)).ConfigureAwait(false))
+            {
+                T.Eq((await c.SendAsync(Msg("status")).ConfigureAwait(false))!["state"]!.GetValue<string>(), "running");
+            }
+            await stop.CancelAsync().ConfigureAwait(false);
+            T.Eq(await run.WaitAsync(TimeSpan.FromSeconds(60)).ConfigureAwait(false), 0);
+            var files = new ProtectedFiles(ring);
+            IReadOnlyList<AuditEntry> chain = AuditLog.ReadEntries(paths.AuditFile, files);
+            T.Check(chain.Any(e => e.Event == "audit.locked-segment") && chain.Any(e => e.Event == "key.unlocked") && chain.Any(e => e.Event == "agent.start"));
+            T.Check(AuditLog.ReadLockedEntries(paths.AuditFile, files).Any(e => e.Event == "key.locked"));
+            T.Check(AuditLog.Verify(paths.AuditFile, AuditKeys.UnderKeyRing(files), files).IsIntact);
+        });
+
+        T.Case("agent: settings written by a newer version stop the start, nothing changed (B11); not set up is said plainly", async () =>
+        {
+            string data = T.NewTempDir("agent-newer");
+            var paths = new AppPaths(data);
+            paths.EnsureCreated();
+            TestKeys.Files.Write(paths.SettingsFile, SettingsStore.Kind, "settings", "{\"version\":2}"u8);
+            byte[] before = File.ReadAllBytes(paths.SettingsFile);
+            var o = new AgentOptions { Mode = AgentMode.Foreground, DataDir = data, Endpoint = Endpoint(), Ring = TestKeys.Ring, MapStaticAssets = false };
+            T.Eq(await AgentRunner.RunAsync(o, new NoLifecycle(), CancellationToken.None).ConfigureAwait(false), 4);
+            T.Check(File.ReadAllBytes(paths.SettingsFile).AsSpan().SequenceEqual(before));
+            var none = new AgentOptions { Mode = AgentMode.Foreground, DataDir = T.NewTempDir("agent-none"), Endpoint = Endpoint(), MapStaticAssets = false };
+            T.Eq(await AgentRunner.RunAsync(none, new NoLifecycle(), CancellationToken.None).ConfigureAwait(false), 3);
+        });
+
+        T.Case("agent: shutdown stops new transfers, gives running ones the drain time and marks the rest \"interrupted by agent stop\" (B10)", async () =>
+        {
+            using var jobs = new NetworkJobs();
+            using var release = new SemaphoreSlim(0);
+            NetworkJob quick = jobs.Start(NetworkJobKind.Retrieve, "PACS", "quick", null, 1, (j, ct) =>
+            {
+                release.Wait(ct);
+                return NetworkJobState.Completed;
+            }, null);
+            NetworkJob slow = jobs.Start(NetworkJobKind.Send, "PACS", "slow", null, 1, (j, ct) =>
+            {
+                ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(60));
+                return NetworkJobState.Cancelled;
+            }, null);
+            jobs.StopAccepting();
+            bool refused = false;
+            try
+            {
+                jobs.Start(NetworkJobKind.Retrieve, "PACS", "late", null, 1, (j, ct) => NetworkJobState.Completed, null);
+            }
+            catch (NetworkException)
+            {
+                refused = true;
+            }
+            T.Check(refused);
+            release.Release();
+            int interrupted = await jobs.DrainAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
+            T.Eq(interrupted, 1);
+            T.Eq(quick.State, NetworkJobState.Completed);
+            T.Eq(slow.State, NetworkJobState.Cancelled);
+            T.Check(slow.Notes.Contains("interrupted by agent stop"));
+        });
+
+        T.Case("agent: the receiver's saved address is used while this computer has it; else the main LAN card's, never every interface (Q2, B4)", () =>
+        {
+            ListenCandidate[] here = [new(IPAddress.Parse("10.0.0.5"), "eth0", true), new(IPAddress.Parse("192.168.1.9"), "wlan0", false)];
+            T.Eq(ListenAddresses.Resolve("192.168.1.9", here), ("192.168.1.9", (string?)null));
+            T.Eq(ListenAddresses.Resolve("", here), ("", (string?)null)); // "every interface", chosen at install
+            (string bind, string? why) = ListenAddresses.Resolve("172.16.0.3", here);
+            T.Eq(bind, "10.0.0.5");
+            T.Check(why is not null);
+            (bind, why) = ListenAddresses.Resolve("172.16.0.3", []);
+            T.Eq(bind, "127.0.0.1");
+            T.Check(why is not null && bind.Length > 0);
+            T.Eq(ListenAddresses.Resolve("127.0.0.1", []).Bind, "127.0.0.1");
+            T.Note("this computer's main address: " + (ListenAddresses.MainLanAddress()?.ToString() ?? "none"));
+        });
+
+        T.Case("agent: key rotation re-wraps every app file under a new key, checks each, then destroys the earlier key (B24)", () =>
+        {
+            string dir = T.NewTempDir("agent-rotate");
+            var paths = new AppPaths(Path.Combine(dir, "data"));
+            paths.EnsureCreated();
+            using RecoveryKey rk = RecoveryKey.Create();
+            using KeyRing ring = KeyRing.Create(paths.KeyRingFile, KeyFileProvider.Create(Path.Combine(dir, "root.key")), rk);
+            var files = new ProtectedFiles(ring);
+            var settings = new SettingsStore(paths.SettingsFile, files);
+            settings.Update(p => p.Theme = "light");
+            settings.Update(p => p.Theme = "dark");
+            Core.Platform.SecretStores.Protected(paths.SecretsFolder, files).Write("node1.password", "pw");
+            new Core.Measure.AnnotationStore(paths.AnnotationFolder, "alice", files).SaveCalibration("1.2.3", 0.5);
+            using (var a = new AuditLog(paths.AuditFile, AuditKeys.UnderKeyRing(files), files, maxFileBytes: 2048))
+            {
+                for (int i = 0; i < 20; i++)
+                {
+                    a.Append("study.open", AuditOutcome.Success, new Dictionary<string, string> { ["n"] = i.ToString(System.Globalization.CultureInfo.InvariantCulture) });
+                }
+            }
+            IReadOnlyList<AppFile> all = AppFileCatalog.Enumerate(paths);
+            T.Check(all.Count >= 8);
+            T.Check(all.Any(f => f.Kind == "secret") && all.Any(f => f.Kind == "annotation") && all.Any(f => f.Kind == "audit") && all.Any(f => f.Kind == "audit-key"));
+            using (RecoveryKey wrong = RecoveryKey.Create())
+            {
+                bool refused = false;
+                try
+                {
+                    KeyRotation.Run(paths, ring, wrong);
+                }
+                catch (System.Security.Cryptography.CryptographicException)
+                {
+                    refused = true;
+                }
+                T.Check(refused);
+            }
+            RotationResult r = KeyRotation.Run(paths, ring, rk);
+            T.Check(r.Finished, string.Join("; ", r.Failed.Select(x => x.Path + ": " + x.Problem)));
+            T.Eq(r.Files, all.Count);
+            T.Eq(ring.KekVersion, 2);
+            T.Eq(ring.PreviousVersions.Count, 0);
+            T.Eq(new SettingsStore(paths.SettingsFile, files).Current.Theme, "dark");
+            T.Eq(Core.Platform.SecretStores.Protected(paths.SecretsFolder, files).Read("node1.password"), "pw");
+            T.Check(AuditLog.Verify(paths.AuditFile, AuditKeys.UnderKeyRing(files), files).IsIntact);
+            T.Check(all.All(f => ring.IsCurrent(EnvelopeHeader.Parse(File.ReadAllBytes(f.Path)).KekWrapped.Span)));
+            T.Check(KeyRing.VerifyRecovery(paths.KeyRingFile, rk)); // the printed recovery key still works
         });
     }
 }

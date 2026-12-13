@@ -3,7 +3,10 @@
        opening the window (decision A1 option a, isolated in BrowserLauncher), shutdown. -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <AssemblyName>siaara-viewer</AssemblyName>
+    <!-- M3 Step 1 (B1): the host becomes the background agent; siaara-viewer is the per-user launcher. -->
+    <AssemblyName>siaara-agent</AssemblyName>
+    <!-- LibraryImport (source-generated P/Invoke) for the service manager and the OS log (our own code, no packages). -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Siaara.Viewer.Host</RootNamespace>
     <!-- Blazor's own script (_framework/blazor.web.js) ships in .NET 10 as the SDK pack
          Microsoft.AspNetCore.App.Internal.Assets, which the Web SDK fetches only when the app project

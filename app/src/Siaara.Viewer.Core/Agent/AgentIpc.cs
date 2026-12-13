@@ -47,6 +47,31 @@ public static class AgentProtocol
     /// <returns>The path.</returns>
     public static string ServiceSocketPath() => OperatingSystem.IsMacOS() ? "/var/run/siaara/agent.sock" : "/run/siaara/agent.sock";
 
+    /// <summary>
+    /// The endpoint of an agent: the service's socket or pipe, or the per-user agent's (the user's runtime folder, or the
+    /// data folder, for the socket; "SiaaraAgent-" and a hash of the user's SID for the pipe).
+    /// </summary>
+    /// <param name="mode">Run mode.</param>
+    /// <param name="paths">The data folders (per-user and foreground modes).</param>
+    /// <returns>The socket path or pipe name.</returns>
+    public static string EndpointFor(AgentMode mode, Settings.AppPaths paths)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+        if (mode == AgentMode.Service)
+        {
+            return OperatingSystem.IsWindows() ? PipeName : ServiceSocketPath();
+        }
+        if (OperatingSystem.IsWindows())
+        {
+            string sid = LocalAccounts.Current().UserId;
+            return PipeName + "-" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(sid)))[..16];
+        }
+        string? runtime = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+        return !string.IsNullOrEmpty(runtime) && Path.IsPathRooted(runtime) && paths.BaseFolder == Settings.AppPaths.ForCurrentUser().BaseFolder
+            ? Path.Combine(runtime, "siaara", "agent.sock")
+            : Path.Combine(paths.BaseFolder, "agent.sock");
+    }
+
     /// <summary>A success response.</summary>
     /// <param name="type">The request type it answers.</param>
     /// <returns>The object to fill.</returns>

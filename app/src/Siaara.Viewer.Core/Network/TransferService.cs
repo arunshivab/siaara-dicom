@@ -471,6 +471,19 @@ public sealed class NetworkServices : IDisposable
         }
     }
 
+    /// <summary>
+    /// The agent's shutdown order (M3 Step 1, B10): no new transfers, the receiver stops, running transfers get the drain
+    /// time (D5), the rest are cancelled as "interrupted by agent stop". The store closes after this (the caller).
+    /// </summary>
+    /// <param name="drain">Drain time.</param>
+    /// <returns>How many transfers were interrupted.</returns>
+    public async Task<int> ShutdownAsync(TimeSpan drain)
+    {
+        Jobs.StopAccepting();
+        Scp.Stop();
+        return await Jobs.DrainAsync(drain).ConfigureAwait(false);
+    }
+
     /// <summary>Cancels transfers and stops the receiver. Call before the store closes.</summary>
     public void Dispose()
     {

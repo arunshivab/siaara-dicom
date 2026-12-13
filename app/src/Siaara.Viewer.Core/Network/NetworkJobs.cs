@@ -314,6 +314,7 @@ public sealed class NetworkJobs : IDisposable
     private int _running;
     private int _peak;
     private volatile bool _disposed;
+    private volatile bool _stopping;
 
     /// <summary>Creates the list.</summary>
     public NetworkJobs()
@@ -439,6 +440,10 @@ public sealed class NetworkJobs : IDisposable
         Func<NetworkJob, CancellationToken, NetworkJobState> work, Func<NetworkJob>? retry)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_stopping)
+        {
+            throw new NetworkException("The agent is stopping; no new transfer is started.");
+        }
 #pragma warning disable CA2000 // Owned by the list (disposed when the row is dropped).
         var job = new NetworkJob(this, kind, nodeName, title, studyInstanceUid, total);
 #pragma warning restore CA2000
@@ -509,6 +514,42 @@ public sealed class NetworkJobs : IDisposable
                 }
             }
         }
+    }
+
+    /// <summary>True once <see cref="StopAccepting"/> was called (agent shutdown).</summary>
+    public bool IsStopping => _stopping;
+
+    /// <summary>Shutdown, first step (M3 Step 1, B10): no new transfer is started from now on.</summary>
+    public void StopAccepting() => _stopping = true;
+
+    /// <summary>
+    /// Shutdown, after the receiver stopped (B10): waits up to <paramref name="drain"/> (D5: 30 s) for running and queued
+    /// transfers to finish, then cancels the rest with the note "interrupted by agent stop".
+    /// </summary>
+    /// <param name="drain">How long to wait.</param>
+    /// <returns>How many transfers were interrupted.</returns>
+    public async Task<int> DrainAsync(TimeSpan drain)
+    {
+        NetworkJob[] open;
+        lock (_gate)
+        {
+            open = [.. _jobs.Where(j => !j.IsFinished && j.Kind != NetworkJobKind.Receive)];
+        }
+        if (open.Length > 0)
+        {
+            await Task.WhenAny(Task.WhenAll(open.Select(j => j.Completion)), Task.Delay(drain)).ConfigureAwait(false);
+        }
+        NetworkJob[] left = [.. open.Where(j => !j.IsFinished)];
+        foreach (NetworkJob j in left)
+        {
+            j.Note("interrupted by agent stop");
+            j.Cancel();
+        }
+        if (left.Length > 0)
+        {
+            await Task.WhenAny(Task.WhenAll(left.Select(j => j.Completion)), Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+        }
+        return left.Length;
     }
 
     /// <summary>Cancels every unfinished job (shutdown, sign out) and waits briefly for them to stop.</summary>

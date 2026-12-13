@@ -13,6 +13,9 @@ namespace Siaara.Viewer.Core.Settings;
 /// </summary>
 public sealed class SettingsStore
 {
+    /// <summary>The settings version this code writes and reads (B11: a newer one is refused).</summary>
+    public const int CurrentVersion = 1;
+
     /// <summary>File kind in the envelope format.</summary>
     public const string Kind = "settings";
 
@@ -113,6 +116,12 @@ public sealed class SettingsStore
             try
             {
                 p = JsonSerializer.Deserialize(content, SettingsJsonContext.Default.UserPrefs) ?? new UserPrefs();
+                if (p.Version > CurrentVersion)
+                {
+                    // B11: a newer SIAARA wrote these settings; nothing is changed and the agent does not start.
+                    throw new NotSupportedException("The settings were written by a newer SIAARA version (settings version "
+                        + p.Version.ToString(CultureInfo.InvariantCulture) + "); nothing was changed.");
+                }
             }
             catch (JsonException)
             {
