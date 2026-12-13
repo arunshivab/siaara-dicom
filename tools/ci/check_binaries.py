@@ -49,6 +49,15 @@ BASELINE = os.path.join(HERE, "abi", "exported_symbols.txt")
 EXPORT_PREFIX = "siaara_"
 
 
+
+def _shown(path):
+    """The path relative to the working folder when it can be (on Windows a file on another drive
+    has no relative path), else the absolute path."""
+    try:
+        return os.path.relpath(path)
+    except ValueError:
+        return os.path.abspath(path)
+
 def host_os():
     s = platform.system()
     return {"Linux": "linux", "Darwin": "macos", "Windows": "windows"}.get(s, s.lower())
@@ -175,7 +184,7 @@ def cmd_deps(args):
             if denied or not allowed:
                 bad += 1
     if bad:
-        print("%d dependency problem(s); allow-list: %s" % (bad, os.path.relpath(ALLOWLIST)))
+        print("%d dependency problem(s); allow-list: %s" % (bad, _shown(ALLOWLIST)))
         return 1
     return 0
 
@@ -194,7 +203,7 @@ def compare_symbols(syms, base, declared, label=""):
         lines.append("symbols removed from the C ABI%s (breaks existing callers):" % where)
         lines += ["  - " + x for x in removed]
     if added:
-        lines.append("symbols added that are not in the baseline%s (update %s if planned):" % (where, os.path.relpath(BASELINE)))
+        lines.append("symbols added that are not in the baseline%s (update %s if planned):" % (where, _shown(BASELINE)))
         lines += ["  + " + x for x in added]
     if declared is not None:
         missing = sorted(declared - set(syms))

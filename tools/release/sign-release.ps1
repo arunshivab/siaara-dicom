@@ -73,8 +73,12 @@ Run "gh api `"repos/$Repo/contents/.github/release-signers?ref=$Tag`" -H `"Accep
 $line = Get-Content -LiteralPath $signers | Where-Object { $_ -match '^release@siaara\s' } | Select-Object -First 1
 if (-not $line) { Fail ".github/release-signers of $Tag has no release@siaara line" }
 $pub = Join-Path $dir "signer.pub"
-$parts = $line -split '\s+'
-[System.IO.File]::WriteAllText($pub, ($parts[1] + " " + $parts[2] + "`n"), (New-Object System.Text.UTF8Encoding $false))
+# The line is: release@siaara namespaces="siaara-release" <key type> <key> [comment] (as check_signers.sh reads it)
+$parts = $line.Trim() -split '\s+'
+if ($parts.Count -lt 4 -or $parts[0] -ne 'release@siaara' -or $parts[1] -ne 'namespaces="siaara-release"') {
+    Fail ".github/release-signers of $Tag is not 'release@siaara namespaces=""siaara-release"" <type> <key>'"
+}
+[System.IO.File]::WriteAllText($pub, ($parts[2] + " " + $parts[3] + "`n"), (New-Object System.Text.UTF8Encoding $false))
 $fp = (ssh-keygen -lf $pub) -split '\s+'
 if ($fp[1] -ne $Fingerprint) { Fail "release-signers holds key $($fp[1]), not the pinned $Fingerprint" }
 foreach ($f in $pkg, $sums) {
