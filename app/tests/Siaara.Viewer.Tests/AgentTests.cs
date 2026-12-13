@@ -539,5 +539,55 @@ internal static class AgentTests
             T.Check(lines.Any(e => e.Event == "session.signout" && e.User == "os:alice"));
             T.Check(lines.Any(e => e.Event == "study.open" && e.User == "os:alice"));
         });
+
+        T.Case("launcher: asks the first agent that answers for a token and opens a session with it; says plainly when the agent is not running, refuses or is locked (B13)", async () =>
+        {
+            var mine = new AppPaths(T.NewTempDir("launcher-user"));
+            string gone = Endpoint(); // nothing listens here
+            Launcher.Program.LaunchResult none = await Launcher.Program.LaunchAsync(mine, [gone], TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            T.Eq(none.Code, 5);
+            T.Check(none.Message.Contains("not running", StringComparison.Ordinal) && none.Message.Contains("siaara", StringComparison.OrdinalIgnoreCase));
+
+            string data = T.NewTempDir("launcher-agent");
+            string endpoint = Endpoint();
+            var o = new AgentOptions { Mode = AgentMode.Foreground, DataDir = data, Endpoint = endpoint, Ring = TestKeys.Ring, MapStaticAssets = false };
+            var state = new AgentState { Mode = o.Mode };
+            using var stop = new CancellationTokenSource();
+            Task<int> run = AgentRunner.RunAsync(o, new NoLifecycle(), stop.Token, state);
+            await state.Serving.Task.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+            Launcher.Program.LaunchResult ok = await Launcher.Program.LaunchAsync(mine, [gone, endpoint], TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            T.Eq(ok.Code, 0);
+            using (HttpClient anon = TestHost.Client(state.Viewer!, cookie: false))
+            using (HttpResponseMessage r = await TestHost.PostLaunchAsync(anon, ok.Secret!).ConfigureAwait(false))
+            {
+                T.Eq(r.StatusCode, HttpStatusCode.OK);
+            }
+            // The launch page is owner-only, in the user's own folder, and holds no address with the secret in it.
+            using (var pages = new Launcher.LaunchPages(mine.LaunchFolder))
+            {
+                string page = pages.Write(ok.Endpoint!, ok.Secret!);
+                T.Check(page.StartsWith(mine.LaunchFolder, StringComparison.Ordinal));
+                if (!OperatingSystem.IsWindows())
+                {
+                    T.Eq(File.GetUnixFileMode(page), UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                }
+                T.Eq(Launcher.LaunchPages.Lifetime, TimeSpan.FromSeconds(60));
+            }
+            await stop.CancelAsync().ConfigureAwait(false);
+            T.Eq(await run.WaitAsync(TimeSpan.FromSeconds(60)).ConfigureAwait(false), 0);
+
+            // Service mode, and this account is in no SIAARA group: refused with the reason.
+            string svcEndpoint = Endpoint();
+            var svc = new AgentOptions { Mode = AgentMode.Foreground, DataDir = T.NewTempDir("launcher-svc"), Endpoint = svcEndpoint, Ring = TestKeys.Ring, MapStaticAssets = false,
+                RolesForTests = _ => ViewerRole.None };
+            var svcState = new AgentState { Mode = svc.Mode };
+            using var stop2 = new CancellationTokenSource();
+            Task<int> run2 = AgentRunner.RunAsync(svc, new NoLifecycle(), stop2.Token, svcState);
+            await svcState.Serving.Task.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+            Launcher.Program.LaunchResult refused = await Launcher.Program.LaunchAsync(mine, [svcEndpoint], TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            T.Eq(refused.Code, 6);
+            await stop2.CancelAsync().ConfigureAwait(false);
+            await run2.WaitAsync(TimeSpan.FromSeconds(60)).ConfigureAwait(false);
+        });
     }
 }

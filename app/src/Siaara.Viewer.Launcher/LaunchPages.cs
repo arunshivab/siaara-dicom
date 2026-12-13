@@ -5,9 +5,8 @@ using System.Security.Cryptography;
 using System.Text;
 using Siaara.Viewer.Core.Logging;
 using Siaara.Viewer.Core.Platform;
-using Siaara.Viewer.Web.Security;
 
-namespace Siaara.Viewer.Host;
+namespace Siaara.Viewer.Launcher;
 
 /// <summary>
 /// One-shot launch pages (R-113). The launch secret never appears on a command line: the host writes
@@ -21,7 +20,7 @@ namespace Siaara.Viewer.Host;
 internal sealed class LaunchPages : IDisposable
 {
     /// <summary>How long a launch page (and the secret in it) may stay unused.</summary>
-    public static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(5);
+    public static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(60); // B16: deleted after use or after 60 s
 
     private readonly string _folder;
     private Timer? _sweep;

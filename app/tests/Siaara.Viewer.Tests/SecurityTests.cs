@@ -22,6 +22,7 @@ using Siaara.Viewer.Core.Samples;
 using Siaara.Viewer.Core.Store;
 using Siaara.Viewer.Core.Viewing;
 using Siaara.Viewer.Host;
+using Siaara.Viewer.Launcher;
 using Siaara.Viewer.Web.Security;
 using Siaara.Viewer.Web.Streaming;
 

@@ -13,5 +13,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Siaara.Viewer.Host/Siaara.Viewer.Host.csproj" />
+    <ProjectReference Include="../../src/Siaara.Viewer.Launcher/Siaara.Viewer.Launcher.csproj" />
   </ItemGroup>
 </Project>
