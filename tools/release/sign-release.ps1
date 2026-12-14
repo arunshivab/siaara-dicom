@@ -188,7 +188,7 @@ if ($unchecked.Count -gt 0) {
     $runsJson = (gh api "repos/$Repo/actions/workflows/release.yml/runs?event=push&branch=$Tag&per_page=50") -join "`n"
     if ($LASTEXITCODE -ne 0) { Fail "cannot list the release.yml runs of $Tag" }
     $run = @(($runsJson | ConvertFrom-Json).workflow_runs | Where-Object { $_.head_sha -eq $commit -and $_.conclusion -eq "success" }) | Select-Object -First 1
-    if (-not $run) { Fail "no successful release.yml run for $Tag on $commit: nothing is signed" }
+    if (-not $run) { Fail "no successful release.yml run for $Tag on ${commit}: nothing is signed" }
     $anchorRun = [string]$run.id
     Write-Host "   release.yml run $anchorRun built $Tag on $commit"
     # (2) Every asset of the draft other than signatures was uploaded by GitHub Actions.
