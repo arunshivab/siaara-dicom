@@ -35,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Install clang with the sanitizer and libFuzzer runtimes
-        run: sudo apt-get update && sudo apt-get install -y clang-18 libclang-rt-18-dev
+        run: bash tools/ci/apt-update.sh && sudo apt-get install -y clang-18 libclang-rt-18-dev
       - name: Configure
         run: >
           cmake -S . -B build-fuzz -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18

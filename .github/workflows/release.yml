@@ -127,7 +127,7 @@ jobs:
           echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - name: Install 32-bit toolchain
         if: matrix.multilib
-        run: sudo apt-get update && sudo apt-get install -y gcc-multilib g++-multilib
+        run: bash tools/ci/apt-update.sh && sudo apt-get install -y gcc-multilib g++-multilib
       - name: Put dumpbin on PATH
         if: runner.os == 'Windows'
         shell: pwsh
