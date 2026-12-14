@@ -241,6 +241,118 @@ TEST_CASE("codec limits/R-010 J2K tiny precincts cannot amplify code-block metad
     CHECK_EQ(st.code, Errc::LimitExceeded);
 }
 
+// R-262 (a): SOC, SIZ (w x h, three 8-bit components, one tile), COD (default precincts, no MCT,
+// 9/7 irreversible), QCD (scalar derived), one tile-part of empty packets, EOC.
+Buf j2k_stream_rgb97(std::uint32_t w, std::uint32_t h, int levels) {
+    Buf b;
+    be16(b, 0xFF4F);
+    be16(b, 0xFF51);
+    be16(b, 38 + 3 * 3);
+    be16(b, 0);
+    be32(b, w);
+    be32(b, h);
+    be32(b, 0);
+    be32(b, 0);
+    be32(b, w);
+    be32(b, h);
+    be32(b, 0);
+    be32(b, 0);
+    be16(b, 3);
+    for (int c = 0; c < 3; ++c) {
+        b.push_back(7);  // 8-bit unsigned
+        b.push_back(1);
+        b.push_back(1);
+    }
+    be16(b, 0xFF52);
+    be16(b, 12);
+    b.push_back(0x00);  // Scod: default precincts
+    b.push_back(0x00);  // LRCP
+    be16(b, 1);         // one layer
+    b.push_back(0x00);  // no MCT
+    b.push_back(static_cast<std::uint8_t>(levels));
+    b.push_back(4);  // 64 x 64 nominal code-blocks
+    b.push_back(4);
+    b.push_back(0);
+    b.push_back(0);  // 9-7 irreversible
+    be16(b, 0xFF5C);
+    be16(b, 5);
+    b.push_back(0x21);  // one guard bit, scalar derived
+    be16(b, 8u << 11);  // exponent 8, mantissa 0
+    be16(b, 0xFF90);
+    be16(b, 10);
+    be16(b, 0);
+    be32(b, 0);  // Psot 0: to EOC
+    b.push_back(0);
+    b.push_back(1);
+    be16(b, 0xFF93);
+    for (int i = 0; i < 3 * (levels + 1); ++i) b.push_back(0x00);  // empty packets
+    be16(b, 0xFFD9);
+    return b;
+}
+
+// R-262 (a): the tile's coefficient buffers follow from SIZ/COD alone, so a tile whose buffers cannot
+// fit the memory budget is refused before setup_tile (code-block and precinct metadata) and packet
+// reading, not after them. A 16384 x 16384 tile needs 1 GiB of coefficients: with a 512 MiB budget it
+// must be refused without allocating its metadata. (Security round 14.)
+TEST_CASE("codec limits/R-262 J2K tile buffers are checked against the budget before setup") {
+    const Buf cs = j2k_stream(16384, 16384, 5, 0xFF, 0xFF);
+    FrameInfo fi = gray(16384, 16384);
+    fi.memory_budget = std::uint64_t{512} << 20;
+    Buf out(static_cast<std::size_t>(fi.frame_bytes()));
+    Status st;
+    std::size_t peak = 0;
+    const auto t0 = Clock::now();
+    {
+        siaara_test::AllocGuard guard(256u << 20);
+        st = decode_j2k(cs, fi, out);
+        peak = guard.peak();
+    }
+    const double took = seconds_since(t0);
+    std::printf("  decode: %s, peak %.2f MB, %.3f s\n", st.message.c_str(), static_cast<double>(peak) / 1048576.0, took);
+    CHECK_EQ(st.code, Errc::LimitExceeded);
+    CHECK(st.message.find("tile buffers") != std::string::npos);
+    CHECK(peak < (1u << 20));  // no code-block / precinct metadata was allocated
+    // The same image with a budget that fits still decodes.
+    fi.memory_budget = std::uint64_t{2} << 30;
+    CHECK(decode_j2k(cs, fi, out).is_ok());
+}
+
+// R-262 (a), testing's finding (results-2026-12-14d): the early check must be a lower bound of what
+// decode_tile charges. A colour 9/7 tile charges all coefficient buffers (12 B/px for RGB) and then one
+// 9/7 output copy at a time (peak 16 B/px plus metadata), not 8 B/px for every 9/7 component at once
+// (24 B/px). The smallest budget that decodes this 512 x 512 RGB tile is 16.2 B/px with or without
+// the early check (measured 14 Dec 2026 with the check switched off: the same 4,246,270 bytes), so it
+// must stay below the over-counting form's 24 B/px.
+TEST_CASE("codec limits/R-262 J2K early tile check never refuses a colour 9/7 tile the decoder fits") {
+    const std::uint32_t w = 512, h = 512;
+    const Buf cs = j2k_stream_rgb97(w, h, 5);
+    FrameInfo fi = gray(h, w);
+    fi.samples_per_pixel = 3;
+    Buf out(static_cast<std::size_t>(fi.frame_bytes()));
+    fi.memory_budget = std::uint64_t{1} << 30;
+    const Status ok = decode_j2k(cs, fi, out);
+    std::printf("  rgb 9/7 at 1 GiB: %s\n", ok.is_ok() ? "ok" : ok.message.c_str());
+    REQUIRE(ok.is_ok());
+    // Smallest budget that decodes, by bisection.
+    std::uint64_t lo = 1, hi = std::uint64_t{1} << 30;
+    while (lo < hi) {
+        const std::uint64_t mid = lo + (hi - lo) / 2;
+        fi.memory_budget = mid;
+        if (decode_j2k(cs, fi, out).is_ok()) hi = mid;
+        else lo = mid + 1;
+    }
+    const std::uint64_t px = std::uint64_t{w} * h;
+    std::printf("  smallest budget %llu bytes (%.2f B/px)\n", static_cast<unsigned long long>(lo),
+                static_cast<double>(lo) / static_cast<double>(px));
+    fi.memory_budget = lo;
+    CHECK(decode_j2k(cs, fi, out).is_ok());
+    fi.memory_budget = lo - 1;
+    const Status below = decode_j2k(cs, fi, out);
+    CHECK_EQ(below.code, Errc::LimitExceeded);
+    CHECK(lo >= 16 * px);  // all coefficients plus one 9/7 output copy
+    CHECK(lo < 24 * px);   // the over-counting form (8 B/px per 9/7 component) would have refused it
+}
+
 TEST_CASE("codec limits/R-010 J2K ordinary precincts on the same image still decode within bounds") {
     // Default precincts (Scod bit 0 clear in effect: 2^15) on the same empty 2048 x 2048 image.
     Buf cs = j2k_stream(2048, 2048, 5, 0xFF, 0xFF);

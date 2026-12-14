@@ -1231,6 +1231,69 @@ inline std::uint32_t roi_adjust(std::uint32_t v, int s) {
     return ((q >> s) << 1) | (1u << pn);
 }
 
+namespace {
+// R-262 (a): a lower bound of the bytes decode_tile charges for the tile-component buffers of tile
+// `t`, from SIZ, COD and COC alone (the same COC/COD precedence as setup_tile). decode_tile checks it
+// against the budget before setup_tile and packet reading, which for a large tile take seconds before
+// the charges made later would refuse it.
+//
+// decode_tile charges every component's coefficient buffer (4 bytes a sample), then goes through the
+// components in index order: a 9/7 component charges its output copy (the same size), and each
+// component's buffers are released before the next one. So the peak is
+//     max( sum of all coef_i,  max over 9/7 components c of ( sum over i >= c of coef_i + coef_c ) ).
+// Code-block and precinct metadata is charged on top, so this never refuses a tile that the later
+// charges would accept (testing's check, 14 Dec 2026: 144/144 legitimate minimum budgets). UINT64_MAX
+// on overflow.
+std::uint64_t tile_buffer_bytes(const Codestream& cs, const TileIn* tin, std::size_t t) noexcept {
+    const Siz& siz = cs.siz;
+    const std::int64_t p = static_cast<std::int64_t>(t % siz.ntx);
+    const std::int64_t q = static_cast<std::int64_t>(t / siz.ntx);
+    const std::int64_t tx0 = std::max<std::int64_t>(std::int64_t{siz.xto} + p * siz.xt, siz.xo);
+    const std::int64_t ty0 = std::max<std::int64_t>(std::int64_t{siz.yto} + q * siz.yt, siz.yo);
+    const std::int64_t tx1 = std::min<std::int64_t>(std::int64_t{siz.xto} + (p + 1) * siz.xt, siz.xsiz);
+    const std::int64_t ty1 = std::min<std::int64_t>(std::int64_t{siz.yto} + (q + 1) * siz.yt, siz.ysiz);
+    const Params& mp = cs.main;
+    const Params* tp = tin ? &tin->params : nullptr;
+    // Coefficient bytes of component c (0 when it has no samples in this tile); false on overflow.
+    const auto coef_of = [&](std::size_t c, std::uint64_t& n) noexcept {
+        const CompSiz& sc = siz.comp[c];
+        const std::int64_t w = ceil_div(tx1, sc.dx) - ceil_div(tx0, sc.dx);
+        const std::int64_t h = ceil_div(ty1, sc.dy) - ceil_div(ty0, sc.dy);
+        n = 0;
+        if (w <= 0 || h <= 0) return true;
+        return checked_mul(static_cast<std::uint64_t>(w), static_cast<std::uint64_t>(h), n) &&
+               checked_mul(n, std::uint64_t{4}, n);
+    };
+    const auto is_97 = [&](std::size_t c) noexcept {
+        int transform;
+        if (tp && c < tp->has_coc.size() && tp->has_coc[c]) transform = tp->coc[c].transform;
+        else if (tp && tp->has_cod) transform = tp->cod.transform;
+        else if (c < mp.has_coc.size() && mp.has_coc[c]) transform = mp.coc[c].transform;
+        else transform = mp.cod.transform;
+        return transform != 1;
+    };
+    // Pass 1: all coefficient buffers.
+    std::uint64_t total = 0;
+    for (std::size_t c = 0; c < siz.comp.size(); ++c) {
+        std::uint64_t n = 0;
+        if (!coef_of(c, n) || !checked_add(total, n, total)) return UINT64_MAX;
+    }
+    // Pass 2: the output stage, one component at a time (`before` is at most `total`).
+    std::uint64_t peak = total, before = 0;
+    for (std::size_t c = 0; c < siz.comp.size(); ++c) {
+        std::uint64_t n = 0;
+        if (!coef_of(c, n)) return UINT64_MAX;
+        if (n != 0 && is_97(c)) {
+            std::uint64_t step = 0;
+            if (!checked_add(total - before, n, step)) return UINT64_MAX;
+            peak = std::max(peak, step);
+        }
+        before += n;
+    }
+    return peak;
+}
+}  // namespace
+
 Status Decoder::decode_tile(std::size_t t) {
     // Everything charged for this tile is released when it is done (or fails).
     std::uint64_t charged = 0;
@@ -1240,6 +1303,9 @@ Status Decoder::decode_tile(std::size_t t) {
         ~Release() { b.release(n); }
     } release{budget, charged};
     const TileIn* tin = cs.tiles[t].get();
+    // R-262 (a): refuse before setup_tile and packet reading when the tile's buffers cannot fit.
+    if (const std::uint64_t need = tile_buffer_bytes(cs, tin, t); need > budget.limit || budget.used > budget.limit - need)
+        return Status(Errc::LimitExceeded, "JPEG 2000: tile buffers exceed the memory budget");
     std::vector<TileComp> comps;
     std::int64_t tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
     if (!tin) {
