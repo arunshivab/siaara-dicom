@@ -120,15 +120,24 @@ jobs:
             if [ -z "$commit" ] || [ -z "$run_id" ]; then
               problems+=("no successful release.yml run for the tag's commit (substitute anchor)")
             else
-              bad=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" \
-                      --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .assets[] | select(.name | endswith(\".sig\") | not) | select(.uploader.login != \"github-actions[bot]\") | .name") || bad="(release not readable)"
-              [ -z "$bad" ] || problems+=("assets not uploaded by GitHub Actions: $(echo $bad)")
+              # R-273: read this release by its tag (no page limit), and fail closed if it can't be read.
+              if rel=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG") && [ -n "$rel" ]; then
+                bad=$(printf '%s' "$rel" | jq -r '.assets[] | select(.name | endswith(".sig") | not) | select(.uploader.login != "github-actions[bot]") | .name')
+                [ -z "$bad" ] || problems+=("assets not uploaded by GitHub Actions: $(echo $bad)")
+              else
+                problems+=("the release for $RELEASE_TAG could not be read (uploader check)")
+              fi
               mkdir -p run-artifacts
               if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --pattern 'dist-*' --dir run-artifacts; then
                 while read -r h f; do
                   f=${f#\*}
-                  m=$(find run-artifacts -type f -name "$f" -print -quit)
-                  if [ -z "$m" ] || [ "$(sha256sum "$m" | cut -d' ' -f1)" != "$h" ]; then
+                  # R-275: every artifact file of that name must match, as in sign-release.ps1.
+                  found=0; ok=1
+                  while IFS= read -r -d '' m; do
+                    found=1
+                    [ "$(sha256sum "$m" | cut -d' ' -f1)" = "$h" ] || ok=0
+                  done < <(find run-artifacts -type f -name "$f" -print0)
+                  if [ "$found" = 0 ] || [ "$ok" = 0 ]; then
                     problems+=("$f does not match what release.yml run $run_id built")
                   fi
                 done < dist/SHA256SUMS
