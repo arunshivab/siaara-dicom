@@ -336,8 +336,10 @@ internal static class Installer
         os.RemoveServiceAccount();
         if (Directory.Exists(os.ProgramDir) && !IsInside(AppContext.BaseDirectory, os.ProgramDir))
         {
-            Directory.Delete(os.ProgramDir, recursive: true);
-            await output.WriteLineAsync("  Removed the program from " + os.ProgramDir + ".").ConfigureAwait(false);
+            // The stopped agent's process can hold its files for a moment after the service reports it stopped.
+            string? left = await DeleteFolderAsync(os.ProgramDir, TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+            await output.WriteLineAsync(left is null ? "  Removed the program from " + os.ProgramDir + "."
+                : "  The program in " + os.ProgramDir + " could not be removed (" + left + "); delete that folder afterwards.").ConfigureAwait(false);
         }
         else if (Directory.Exists(os.ProgramDir))
         {
@@ -346,6 +348,28 @@ internal static class Installer
         await output.WriteLineAsync("The SIAARA agent is uninstalled. The data, its key ring and the encrypted files stay in "
             + paths.BaseFolder + " (nothing is deleted); keep the recovery key.").ConfigureAwait(false);
         return 0;
+    }
+
+    /// <summary>Deletes a folder, trying again while its files are still in use; null when done, else why not.</summary>
+    private static async Task<string?> DeleteFolderAsync(string folder, TimeSpan wait)
+    {
+        DateTime end = DateTime.UtcNow + wait;
+        while (true)
+        {
+            try
+            {
+                Directory.Delete(folder, recursive: true);
+                return null;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                if (DateTime.UtcNow > end)
+                {
+                    return e.Message;
+                }
+                await Task.Delay(500).ConfigureAwait(false);
+            }
+        }
     }
 
     private static bool IsInside(string path, string folder) =>

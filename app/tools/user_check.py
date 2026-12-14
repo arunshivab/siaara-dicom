@@ -40,10 +40,17 @@ def launch_file(program_dir, user):
 
 
 def open_window(chrome, page, out, name, port):
-    proc = subprocess.Popen([chrome, "--headless=new", "--no-sandbox", "--disable-gpu", f"--remote-debugging-port={port}",
+    log = open(f"{out}/chrome-{name}.log", "w")
+    proc = subprocess.Popen([chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", f"--remote-debugging-port={port}",
                              f"--user-data-dir={out}/profile-{name}", "--window-size=1200,800", "about:blank"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    c = Cdp(port)
+                            stdout=log, stderr=subprocess.STDOUT)
+    try:
+        c = Cdp(port)
+    except RuntimeError:
+        proc.terminate()
+        log.close()
+        print(open(f"{out}/chrome-{name}.log").read()[-4000:])
+        raise
     c.call("Page.enable")
     c.call("Runtime.enable")
     c.call("Page.navigate", url="file://" + urllib.parse.quote(page))
