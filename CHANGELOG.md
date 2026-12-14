@@ -125,120 +125,120 @@ C ABI version 1 (`SIAARA_ABI_VERSION`).
 Stated plainly, so that nobody finds them by surprise.
 
 **Not included**
-- **Video codecs and JPEG XL**: MPEG-2, MPEG-4 AVC / H.264, HEVC / H.265 and JPEG XL pixel data
+- `SIA-0.1-060` **Video codecs and JPEG XL**: MPEG-2, MPEG-4 AVC / H.264, HEVC / H.265 and JPEG XL pixel data
   is read, stored, sent and written untouched, but it cannot be decoded, displayed or encoded.
   JPIP and SMPTE ST 2110 referenced pixel data is not fetched.
-- **DICOMweb**: rendered resources (`/rendered`, thumbnails) are not supported (the server
+- `SIA-0.1-061` **DICOMweb**: rendered resources (`/rendered`, thumbnails) are not supported (the server
   answers 406 for `/rendered`; `/thumbnail` has no route and answers 404); UPS-RS is not supported; STOW-RS takes `application/dicom` parts only (no
   metadata + bulk data form).
-- **Print Management is not in the C API or the C# bindings.** (The C++ core has a Print SCU;
+- `SIA-0.1-062` **Print Management is not in the C API or the C# bindings.** (The C++ core has a Print SCU;
   it is not part of the installed interface. There is no Print SCP.)
-- **SUV and ROI calculations are intentionally not in the toolkit.** It gives stored values,
+- `SIA-0.1-063` **SUV and ROI calculations are intentionally not in the toolkit.** It gives stored values,
   modality values, units and geometry; calculations on top belong to the application.
-- User Identity negotiation, and setting a product's own Implementation Class UID / Version
+- `SIA-0.1-064` User Identity negotiation, and setting a product's own Implementation Class UID / Version
   Name, are not available through the C API.
-- No audit trail (PS3.15 audit messages) and no user authentication: these are the product's.
+- `SIA-0.1-065` No audit trail (PS3.15 audit messages) and no user authentication: these are the product's.
 
 **Behaviour to know**
-- **Three memory and reply limits of this release, to be fixed in 0.1.1:**
+- `SIA-0.1-022` **Three memory and reply limits of this release, to be fixed in 0.1.1:**
   (a) the C-GET SCU and `siaara-storescp` hold received instances in memory (they are not
   spooled to disk); (b) when decoding fails, a DICOMweb reply can be cut off after its 200 status
   line has been sent (the client sees a short or broken body, not an error status); (c) memory
   per association can reach about 2 x the spool threshold (`spool_threshold`), not "below" it.
-- **MPPS and UPS state is held in memory** unless the product configures a state folder
+- `SIA-0.1-023` **MPPS and UPS state is held in memory** unless the product configures a state folder
   (`state_folder`); without one it is lost when the SCP stops.
-- **Incomplete-data policies: five of seven are available.** `QUARANTINE` (the default),
+- `SIA-0.1-024` **Incomplete-data policies: five of seven are available.** `QUARANTINE` (the default),
   `REFUSE`, `REFUSE_KEEP_COPY` and `ACCEPT_AS_RECEIVED` for receivers, plus the sender-side
   `allow_incomplete`. `TIERED_BY_DAMAGE` and `REPAIR_ON_RECEIPT` are not built yet, and STOW-RS
   has no per-client policy (one policy per server; the Storage SCP has per-calling-AE overrides).
-- **Files zero-padded to a block size now carry read loss.** A file followed by a run of zero
+- `SIA-0.1-025` **Files zero-padded to a block size now carry read loss.** A file followed by a run of zero
   bytes (some archives and media pad files to a block size) is read, and the bytes after the
   data set are reported as not read: such a file is refused by a save unless incomplete saves
   are allowed, strict mode rejects it, and when received over the network it goes to the
   receive policy (quarantine by default).
-- One recovery heuristic of the file reader (overlong element lengths as written by some GE
+- `SIA-0.1-026` One recovery heuristic of the file reader (overlong element lengths as written by some GE
   systems) is on, in a narrowed form, for local file reads and off for all network input. It can
   misread a non-conformant file whose bytes happen to look like that length error; every such
   read is flagged (`SIAARA_READ_RECOVERED`, warning `ELEMENT_LENGTH_RECOVERED`), is never saved
   or sent as if whole unless explicitly allowed, and the heuristic can be switched off
   (`recover_overlong_lengths`).
-- A Segmentation object that states a false frame count can cost up to about 15 seconds and
+- `SIA-0.1-027` A Segmentation object that states a false frame count can cost up to about 15 seconds and
   336 MB before it is rejected.
-- 3D rendering and volume resampling cannot be cancelled once started.
-- **Decoding has no time bound and cannot be cancelled.** The limits for untrusted input
+- `SIA-0.1-021` 3D rendering and volume resampling cannot be cancelled once started.
+- `SIA-0.1-020` **Decoding has no time bound and cannot be cancelled.** The limits for untrusted input
   (`siaara_read_options`, `DicomPreviewOptions`) bound memory and the amount of work, not the
   time: one frame of a progressive JPEG with hundreds of legal scans can take many seconds
   (`max_scans` / `MaxScans` caps the scans; the preview uses 64). Previews and any other decode
   of untrusted input must run in a **separate process with a kill timer and a memory limit**;
   a thread cannot be abandoned. (A cancel token and a deadline for decodes are planned.)
-- **Inflating can hold about three times `max_inflated_size` in the process** while a deflated
+- `SIA-0.1-028` **Inflating can hold about three times `max_inflated_size` in the process** while a deflated
   data set is read: the output buffer grows by doubling, the bytes in use are at most twice the
   limit, and the freed steps stay in the process heap. Measured on Linux with a limit of
   128 MiB: about 380 MiB resident for a data set of 127 MiB and for a stream that is refused at
   the limit. Give a preview worker about 1 GiB.
-- **After a total loss of the index, every stored file is re-read as network input** (no
+- `SIA-0.1-029` **After a total loss of the index, every stored file is re-read as network input** (no
   overlong-length recovery), also files that were imported locally: such a file can then have
   fewer index columns than before and carries `SIAARA_IDXF_NETWORK` from then on. This is the
   safe default (`reindex_unknown_as_network_input`).
-- **A header-only open reads the whole file in the default open mode.** With
+- `SIA-0.1-030` **A header-only open reads the whole file in the default open mode.** With
   `SIAARA_OPEN_AUTO`, `stop_before_pixel_data` still brings a file of up to 256 MiB into memory
   before it is parsed. For header-only scans of your own files use `SIAARA_OPEN_MAP`.
-- **`SIAARA_OPEN_AUTO` holds up to 256 MiB per open file in memory**, outside any budget
+- `SIA-0.1-030` **`SIAARA_OPEN_AUTO` holds up to 256 MiB per open file in memory**, outside any budget
   (`open_read_threshold` lowers it; larger files are mapped).
-- **A rendered frame costs 4 bytes per pixel at image resolution**, whatever the size of the
+- `SIA-0.1-031` **A rendered frame costs 4 bytes per pixel at image resolution**, whatever the size of the
   viewport, and is refused (`SIAARA_ERR_LIMIT_EXCEEDED`) when that and the decoded frame do not
   fit `frame_memory_budget`; the viewport is not sampled straight from the source yet.
-- **A text value is decoded whole by the string getters** (`siaara_dataset_get_utf8` and the
+- `SIA-0.1-032` **A text value is decoded whole by the string getters** (`siaara_dataset_get_utf8` and the
   others report the needed size, so they convert the entire value first). For untrusted input
   check the stored length first (`siaara_dataset_get_raw`, `DicomDataset.TryGetValueLength`), as
   the preview does (`MaxValueBytes`).
-- **On Windows a mapped file cannot be shortened or replaced by another process**, so the
+- `SIA-0.1-039` **On Windows a mapped file cannot be shortened or replaced by another process**, so the
   hazard of the next item does not arise there; it applies to POSIX systems.
-- **More than about 64 SOP classes in one C-STORE batch** need more than the 128 presentation
+- `SIA-0.1-033` **More than about 64 SOP classes in one C-STORE batch** need more than the 128 presentation
   contexts an association can carry (two per class, more with transcoding targets):
   `siaara_dimse_store_files` then fails with `SIAARA_ERR_LIMIT_EXCEEDED` before connecting. Send such
   a set in smaller batches.
-- **An instance that arrived over the network before this release** has no `SIAARA_IDXF_NETWORK`
+- `SIA-0.1-034` **An instance that arrived over the network before this release** has no `SIAARA_IDXF_NETWORK`
   flag in an existing store's index: unless it is flagged incomplete it is re-read (rebuild,
   verify, DICOMweb replies, C-GET / C-MOVE) with the local defaults, as before.
-- **The up-front size check of a decoding DICOMweb retrieve uses bounds per codec** (JPEG 2000:
+- `SIA-0.1-035` **The up-front size check of a decoding DICOMweb retrieve uses bounds per codec** (JPEG 2000:
   6 or 12 bytes per sample of working memory); a JPEG 2000 codestream with unusually small
   code-blocks can still need more than its bound and end a reply that was started.
-- A crash while an instance is being written into the store can leave a `*.siaara-tmp` file
+- `SIA-0.1-036` A crash while an instance is being written into the store can leave a `*.siaara-tmp` file
   under `data/`; `siaara_store_verify` with repair removes it. (Leftover temporary files of the
   quarantine and of the spool are removed automatically after an hour.)
-- There is no single C function that fills `siaara_read_options` with the limits for untrusted
+- `SIA-0.1-037` There is no single C function that fills `siaara_read_options` with the limits for untrusted
   input; the values are in `examples/c/attachment_preview.h` (`preview_default_limits`) and, in
   C#, `DicomPreviewOptions.Recommended.ToReadOptions()`.
-- New UIDs are not fork-safe: a process that calls `fork()` and creates UIDs in both parent and
+- `SIA-0.1-038` New UIDs are not fork-safe: a process that calls `fork()` and creates UIDs in both parent and
   child without an `exec` can produce the same UID twice.
-- **Memory-mapped files and files that shrink.** A file that is memory-mapped (larger than
+- `SIA-0.1-039` **Memory-mapped files and files that shrink.** A file that is memory-mapped (larger than
   256 MiB by default, or opened with `SIAARA_OPEN_MAP`; also files a store references in place,
   and header-only folder scans) and is shortened by another process while mapped can end the
   process when the missing part is touched. The size is re-checked after mapping and before
   pixel data is decoded (`SIAARA_ERR_TRUNCATED`), which narrows the window but cannot close it.
   For files on shared or network folders that others rewrite in place, use `SIAARA_OPEN_READ`.
-- **The DICOMweb server does not compress on retrieve.** WADO-RS and WADO-URI serve the stored
+- `SIA-0.1-040` **The DICOMweb server does not compress on retrieve.** WADO-RS and WADO-URI serve the stored
   transfer syntax or an uncompressed one; a request for another compressed transfer syntax is
   answered 406. (Planned for the next release.)
-- **Lossy coding on request exists for JPEG-LS Near-Lossless and JPEG 2000 only.** HTJ2K is
+- `SIA-0.1-041` **Lossy coding on request exists for JPEG-LS Near-Lossless and JPEG 2000 only.** HTJ2K is
   written losslessly only; a request for lossy HTJ2K is refused.
-- **JPEG-LS near-lossless coding of signed pixel data is refused** (the error bound would apply
+- `SIA-0.1-041` **JPEG-LS near-lossless coding of signed pixel data is refused** (the error bound would apply
   to the bit pattern, not to the value); lossless JPEG-LS of signed data works.
-- **JPEG Extended (Process 2 & 4) needs 8- or 12-bit data**; other bit depths are refused for
+- `SIA-0.1-041` **JPEG Extended (Process 2 & 4) needs 8- or 12-bit data**; other bit depths are refused for
   that transfer syntax.
-- The validator decides the conditions of the Segmentation functional groups it can decide from
+- `SIA-0.1-042` The validator decides the conditions of the Segmentation functional groups it can decide from
   the data set (Segment Identification, Pixel Measures, Plane Position and Orientation); a
   missing Frame Content group ("required if not empty") is not reported.
-- Only 8- and 16-bit integer pixel data can be recoded by the transcoder; other pixel data is
+- `SIA-0.1-041` Only 8- and 16-bit integer pixel data can be recoded by the transcoder; other pixel data is
   carried unchanged or the transcode is refused.
-- A blocking C call occupies its thread; the C# `...Async` methods run it on a pool thread.
+- `SIA-0.1-043` A blocking C call occupies its thread; the C# `...Async` methods run it on a pool thread.
   On macOS a TLS connect in progress runs to its timeout when cancelled.
-- musl-based Linux (Alpine) is not a supported target; 32-bit x86 Linux has no .NET package
+- `SIA-0.1-085` musl-based Linux (Alpine) is not a supported target; 32-bit x86 Linux has no .NET package
   (there is no such .NET runtime).
 
 **Platforms and assurance**
-- **Windows- and macOS-specific code is tested by CI only**, not on the developers' machines:
+- `SIA-0.1-080` **Windows- and macOS-specific code is tested by CI only**, not on the developers' machines:
   the SChannel TLS backend (`src/net/tls_schannel.cpp`), the Network.framework TLS backend
   (`src/net/tls_apple.cpp`), the Metal GPU backend (`src/gpu/metal_backend.cpp`), Winsock and
   the Windows parts of file handling (owner-only DACLs, atomic replace, long paths:
@@ -246,13 +246,13 @@ Stated plainly, so that nobody finds them by surprise.
   `src/store/`). CI builds and runs the full test suite on Windows x64 / x86 / ARM64 and macOS
   (both slices of the universal binary). Reproducibility of the archives has been verified on
   Linux only.
-- **linux-arm64 release binaries carry no BTI / PAC marking**: the code is compiled with
+- `SIA-0.1-082` **linux-arm64 release binaries carry no BTI / PAC marking**: the code is compiled with
   `-mbranch-protection=standard`, but the statically linked C/C++ runtime of the build image
   lacks the marking, so the linker drops the property for the whole binary. The other hardening
   measures are in place and checked.
-- **The binaries and the NuGet package are not code signed** in this release. Integrity is
+- `SIA-0.1-083` **The binaries and the NuGet package are not code signed** in this release. Integrity is
   given by `SHA256SUMS` and the build provenance attestation.
-- GPU rendering backends depend on the drivers of the machine; the CPU path is the reference.
+- `SIA-0.1-084` GPU rendering backends depend on the drivers of the machine; the CPU path is the reference.
 
 **Planned for the second release**
 - A programme of further configurability: an audit of the toolkit's fixed choices listed 257
