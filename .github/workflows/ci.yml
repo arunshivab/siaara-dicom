@@ -482,6 +482,16 @@ jobs:
         run: |
           sudo launchctl print system/in.sthraas.siaara.agent || true
           log show --last 15m --predicate 'process == "logger" OR process == "siaara-agent"' | tail -200 || true
+      # For a review install on a Windows PC without a C++ toolchain (claude/app/m3-step1-review-guide.md).
+      # Program files only: no data, no keys.
+      - name: Keep the published Windows program for review
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: siaara-viewer-windows-x64
+          path: ${{ runner.temp }}/siaara-pub
+          retention-days: 14
+          if-no-files-found: error
       - name: Install as a real service (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

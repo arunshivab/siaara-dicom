@@ -79,7 +79,16 @@ internal static class Program
             }
         }
         bool either = modeText is null;
-        AgentMode mode = modeText switch { "service" => AgentMode.Service, "user" => AgentMode.User, "foreground" => AgentMode.Foreground, _ => command == "run" ? AgentMode.Foreground : AgentMode.User };
+        // Commands that read the data files themselves use the installed service's data when there is one and no --mode was given.
+        bool readsFiles = command is "logs" or "rotate-key" or "recovery-key" or "key-store";
+        AgentMode mode = modeText switch
+        {
+            "service" => AgentMode.Service,
+            "user" => AgentMode.User,
+            "foreground" => AgentMode.Foreground,
+            _ => command == "run" ? AgentMode.Foreground
+                : readsFiles && KeyRing.Exists(AppPaths.ForMachine().KeyRingFile) ? AgentMode.Service : AgentMode.User,
+        };
         var o = new AgentOptions { Mode = mode, DataDir = dataDir, StoreRoot = store, Verbose = verbose };
 
         switch (command)
