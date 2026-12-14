@@ -145,6 +145,9 @@ jobs:
       - name: sign-release.ps1 reads the committed signer line and finds the pinned key
         shell: pwsh
         run: ./tools/release/sign-release.ps1 -CheckSignersFile .github/release-signers
+      - name: sign-release.ps1 step 9 refuses a changed draft (R-276)
+        shell: pwsh
+        run: ./tools/release/sign-release.ps1 -SelfTest
       - name: check_signers.sh agrees
         run: |
           fp=$(grep -oE 'SHA256:[A-Za-z0-9+/]{43}' .github/workflows/publish-package.yml | head -1)

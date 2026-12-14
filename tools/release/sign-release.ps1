@@ -39,6 +39,9 @@
   here, hold every file SHA256SUMS lists with the same SHA-256. A file whose attached bundle does
   not verify always stops the script.
 
+  -SelfTest runs the step 9 asset comparison on built-in example asset lists and exits (CI runs it,
+  R-276).
+
   -CheckSignersFile <path> only reads and checks a release-signers file (step 2) and exits; the
   CI runs it on the committed .github/release-signers so the parsing cannot break unnoticed (R-258).
 
@@ -52,7 +55,8 @@ param(
     [string]$WorkDir = (Join-Path $HOME "siaara-release-sign"),
     [switch]$NoAttestationOk,
     [switch]$NoPublish,
-    [string]$CheckSignersFile
+    [string]$CheckSignersFile,
+    [switch]$SelfTest
 )
 $ErrorActionPreference = "Stop"
 $Fingerprint = "SHA256:HzPifyVAJG0OGEi+Uw1ceVb7C44jrOoIWMIHlzc8Z5M"   # as in publish-package.yml
@@ -84,6 +88,53 @@ function Read-Signers([string]$Path, [string]$TempDir) {
     if ($LASTEXITCODE -ne 0) { Fail "ssh-keygen cannot read the key in $Path" }
     if ($fp[1] -ne $Fingerprint) { Fail "$Path holds key $($fp[1]), not the pinned $Fingerprint" }
     return ("release@siaara namespaces=""siaara-release"" " + $parts[2] + " " + $parts[3])
+}
+
+# Step 9's comparison (R-274, R-276). Returns $null when the draft may be published, else the reason.
+# $Before: the non-.sig assets at step 1; $Now: all assets now; $LabelName: the version label.
+function Test-DraftUnchanged($Before, $Now, [string]$LabelName) {
+    $Before = @($Before); $Now = @($Now)
+    $nowFiles = @($Now | Where-Object { -not $_.name.EndsWith(".sig") })
+    $nowSigs = @($Now | Where-Object { $_.name.EndsWith(".sig") } | ForEach-Object { $_.name } | Sort-Object)
+    $wantSigs = @("SHA256SUMS.sig", "Siaara.$LabelName.nupkg.sig" | Sort-Object)
+    if (($nowSigs -join "|") -cne ($wantSigs -join "|")) { return "the draft's .sig assets are not exactly the two just attached: $($nowSigs -join ', ')" }
+    if ($Before.Count -eq 0 -or $nowFiles.Count -ne $Before.Count) { return "the draft had $($Before.Count) assets at step 1 and has $($nowFiles.Count) now (signatures not counted)" }
+    $assetId = { "{0}|{1}" -f $_.id, $_.name }
+    $a = @($Before | ForEach-Object $assetId | Sort-Object)
+    $b = @($nowFiles | ForEach-Object $assetId | Sort-Object)
+    if ($a.Count -ne $Before.Count -or $b.Count -ne $nowFiles.Count -or ($a -join "`n") -cne ($b -join "`n")) { return "the draft's assets changed after step 1 (added, removed or replaced)" }
+    foreach ($x in $nowFiles) {
+        if ($x.uploader.login -ne "github-actions[bot]") { return "asset $($x.name) was uploaded by $($x.uploader.login), not by GitHub Actions" }
+    }
+    return $null
+}
+
+if ($SelfTest) {
+    function A([long]$Id, [string]$Name, [string]$By = "github-actions[bot]") { [pscustomobject]@{ id = $Id; name = $Name; uploader = [pscustomobject]@{ login = $By } } }
+    $b0 = @((A 1 "SHA256SUMS"), (A 2 "Siaara.0.1.0.nupkg"), (A 3 "siaara-0.1.0-linux-x64.tar.gz"))
+    $sigs = @((A 10 "SHA256SUMS.sig" "arunshivab"), (A 11 "Siaara.0.1.0.nupkg.sig" "arunshivab"))
+    $cases = @(
+        @{ Name = "unchanged"; Now = $b0 + $sigs; Ok = $true },
+        @{ Name = "replaced (new id)"; Now = @((A 1 "SHA256SUMS"), (A 2 "Siaara.0.1.0.nupkg"), (A 9 "siaara-0.1.0-linux-x64.tar.gz")) + $sigs; Ok = $false },
+        @{ Name = "added"; Now = $b0 + @((A 4 "extra.zip")) + $sigs; Ok = $false },
+        @{ Name = "removed"; Now = @((A 1 "SHA256SUMS"), (A 2 "Siaara.0.1.0.nupkg")) + $sigs; Ok = $false },
+        @{ Name = "renamed"; Now = @((A 1 "SHA256SUMS"), (A 2 "Siaara.0.1.0.nupkg"), (A 3 "other.tar.gz")) + $sigs; Ok = $false },
+        @{ Name = "not uploaded by Actions"; Now = @((A 1 "SHA256SUMS"), (A 2 "Siaara.0.1.0.nupkg"), (A 3 "siaara-0.1.0-linux-x64.tar.gz" "someone")) + $sigs; Ok = $false },
+        @{ Name = "a third .sig"; Now = $b0 + $sigs + @((A 12 "x.sig")); Ok = $false },
+        @{ Name = "one .sig missing"; Now = $b0 + @($sigs[0]); Ok = $false }
+    )
+    $failed = 0
+    foreach ($c in $cases) {
+        $why = Test-DraftUnchanged $b0 $c.Now "0.1.0"
+        $pass = ($null -eq $why) -eq $c.Ok
+        if (-not $pass) { $failed++ }
+        Write-Host ("{0}  {1}: {2}" -f ($(if ($pass) { "ok  " } else { "FAIL" })), $c.Name, ($(if ($why) { $why } else { "publishable" })))
+    }
+    $why = Test-DraftUnchanged @() ($sigs) "0.1.0"
+    if ($null -eq $why) { $failed++; Write-Host "FAIL  empty step-1 list was publishable" } else { Write-Host "ok    empty step-1 list: $why" }
+    if ($failed) { Write-Host "SELF-TEST FAILED: $failed case(s)" -ForegroundColor Red; exit 1 }
+    Write-Host "OK: step 9 self-test passed" -ForegroundColor Green
+    exit 0
 }
 
 if (-not (Get-Command "ssh-keygen" -ErrorAction SilentlyContinue)) { Fail "ssh-keygen is not installed or not on PATH" }
@@ -274,19 +325,9 @@ if ($NoPublish) {
 
 Write-Host "9. Last check of the draft, then publishing it"
 Test-Draft
-$now = @(Get-DraftAssets)
-$nowFiles = @($now | Where-Object { -not $_.name.EndsWith(".sig") })
-$nowSigs = @($now | Where-Object { $_.name.EndsWith(".sig") } | ForEach-Object { $_.name } | Sort-Object)
-$wantSigs = @("SHA256SUMS.sig", "Siaara.$Label.nupkg.sig" | Sort-Object)
-if (($nowSigs -join "|") -cne ($wantSigs -join "|")) { Fail "the draft's .sig assets are not exactly the two just attached: $($nowSigs -join ', '). Not published." }
-$key = { "{0}|{1}" -f $_.id, $_.name }
-$a = @($before | ForEach-Object $key | Sort-Object)
-$b = @($nowFiles | ForEach-Object $key | Sort-Object)
-if (($a -join "`n") -cne ($b -join "`n")) { Fail "the draft's assets changed after step 1 (added, removed or replaced). Not published." }
-foreach ($x in $nowFiles) {
-    if ($x.uploader.login -ne "github-actions[bot]") { Fail "asset $($x.name) was uploaded by $($x.uploader.login), not by GitHub Actions. Not published." }
-}
-Write-Host "   the same $($nowFiles.Count) assets as at step 1, all from GitHub Actions, plus the two signatures"
+$why = Test-DraftUnchanged $before @(Get-DraftAssets) $Label
+if ($why) { Fail "$why. Not published." }
+Write-Host "   the same $($before.Count) assets as at step 1, all from GitHub Actions, plus the two signatures"
 Run "gh release edit $Tag --repo $Repo --draft=false"
 Write-Host "Published: https://github.com/$Repo/releases/tag/$Tag" -ForegroundColor Green
 Write-Host "verify-release and publish-package now run on GitHub; check both are green."
