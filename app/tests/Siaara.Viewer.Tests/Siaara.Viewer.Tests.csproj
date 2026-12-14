@@ -10,6 +10,7 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="Golden/suv-roi-golden.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Vectors/siaara-wire-test-vectors.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Siaara.Viewer.Host/Siaara.Viewer.Host.csproj" />

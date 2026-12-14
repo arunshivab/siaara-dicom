@@ -348,18 +348,7 @@ internal sealed class PezhVaultClient : IDisposable
 
     private string Assertion(string jti, byte[] epk)
     {
-        long now = _clock().ToUnixTimeSeconds();
-        var header = new JsonObject { ["alg"] = "ES256", ["kid"] = _s.Kid, ["typ"] = "JWT" };
-        var claims = new JsonObject
-        {
-            ["iss"] = _s.App,
-            ["aud"] = _s.Instance,
-            ["iat"] = now,
-            ["exp"] = now + PezhVaultWire.AssertionLifetimeSeconds,
-            ["jti"] = jti,
-            ["epk"] = PezhVaultWire.B64Url(epk),
-        };
-        string signingInput = PezhVaultWire.B64Url(Encoding.UTF8.GetBytes(header.ToJsonString())) + "." + PezhVaultWire.B64Url(Encoding.UTF8.GetBytes(claims.ToJsonString()));
+        string signingInput = PezhVaultWire.AssertionSigningInput(_s.Kid, _s.App, _s.Instance, _clock().ToUnixTimeSeconds(), jti, epk);
         byte[] sig = _appKey.SignData(Encoding.ASCII.GetBytes(signingInput), HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
         return signingInput + "." + PezhVaultWire.B64Url(sig);
     }
@@ -501,8 +490,7 @@ internal sealed class PezhVaultClient : IDisposable
         {
             return "its time is more than 2 minutes from ours";
         }
-        byte[] text = PezhVaultWire.AnswerSignedText(instance, node, requestId, nonce, "POST", target, status, serverTime, raw);
-        return _answerKey.VerifyData(text, sig.Signature, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation)
+        return PezhVaultWire.AnswerSignatureValid(_answerKey, sig.Signature, instance, node, requestId, nonce, "POST", target, status, serverTime, raw)
             ? null : "the signature does not match the vault's answer key";
     }
 

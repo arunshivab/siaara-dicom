@@ -3,6 +3,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Nodes;
 
 namespace Siaara.Viewer.Core.Crypto.PezhVault;
 
@@ -83,6 +84,15 @@ internal static class PezhVaultWire
             status.ToString(CultureInfo.InvariantCulture), serverTime, B64Url(SHA256.HashData(rawBody))));
     }
 
+    /// <summary>True when <paramref name="signature"/> (P1363, SHA-256) over the answer's signed text verifies with the answer key.</summary>
+    public static bool AnswerSignatureValid(ECDsa answerKey, ReadOnlySpan<byte> signature, string instance, string node, string requestId,
+        string nonce, string method, string target, int status, string serverTime, ReadOnlySpan<byte> rawBody)
+    {
+        ArgumentNullException.ThrowIfNull(answerKey);
+        byte[] text = AnswerSignedText(instance, node, requestId, nonce, method, target, status, serverTime, rawBody);
+        return answerKey.VerifyData(text, signature, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+    }
+
     /// <summary>Parses "kid=...; sig=..." into its two parts, or null.</summary>
     public static (string Kid, byte[] Signature)? ParseSignatureHeader(string? value)
     {
@@ -134,6 +144,25 @@ internal static class PezhVaultWire
     public const int JtiBytes = 18;
 
     public const double RenewAtShare = 2.0 / 3.0;
+
+    /// <summary>
+    /// The assertion's signing input: base64url(header) "." base64url(claims), header {"alg":"ES256","kid","typ":"JWT"},
+    /// claims {"iss","aud","iat","exp"=iat+30,"jti","epk"} in that order, compact JSON.
+    /// </summary>
+    public static string AssertionSigningInput(string kid, string appId, string instance, long issuedAt, string jti, ReadOnlySpan<byte> clientPoint)
+    {
+        var header = new JsonObject { ["alg"] = "ES256", ["kid"] = kid, ["typ"] = "JWT" };
+        var claims = new JsonObject
+        {
+            ["iss"] = appId,
+            ["aud"] = instance,
+            ["iat"] = issuedAt,
+            ["exp"] = issuedAt + AssertionLifetimeSeconds,
+            ["jti"] = jti,
+            ["epk"] = B64Url(clientPoint),
+        };
+        return B64Url(Encoding.UTF8.GetBytes(header.ToJsonString())) + "." + B64Url(Encoding.UTF8.GetBytes(claims.ToJsonString()));
+    }
 
     /// <summary>A P-256 public point as sent: the 65-byte uncompressed point 04 | X | Y.</summary>
     public static byte[] RawPoint(ECParameters p)
@@ -209,8 +238,20 @@ internal static class PezhVaultWire
     /// <summary>Seals one record: base64url(nonce12 | ciphertext | tag16).</summary>
     public static string SealRecord(ReadOnlySpan<byte> key, ReadOnlySpan<byte> plain, ReadOnlySpan<byte> aad)
     {
+        Span<byte> nonce = stackalloc byte[12];
+        RandomNumberGenerator.Fill(nonce);
+        return SealRecord(key, plain, aad, nonce);
+    }
+
+    /// <summary>Seals one record with the given 12-byte nonce (tests use this; the client always takes a fresh random one).</summary>
+    internal static string SealRecord(ReadOnlySpan<byte> key, ReadOnlySpan<byte> plain, ReadOnlySpan<byte> aad, ReadOnlySpan<byte> nonce12)
+    {
+        if (nonce12.Length != 12)
+        {
+            throw new ArgumentException("A record nonce is 12 bytes.", nameof(nonce12));
+        }
         byte[] rec = new byte[12 + plain.Length + 16];
-        RandomNumberGenerator.Fill(rec.AsSpan(0, 12));
+        nonce12.CopyTo(rec);
         using (var g = new AesGcm(key, 16))
         {
             g.Encrypt(rec.AsSpan(0, 12), plain, rec.AsSpan(12, plain.Length), rec.AsSpan(12 + plain.Length), aad);

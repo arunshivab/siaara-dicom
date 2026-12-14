@@ -180,6 +180,7 @@ internal static class Program
             InstallTests.Register();
             MigrationTests.Register();
             VaultTests.Register();
+            VaultVectorTests.Register();
             StoreImportTests.Register();
             ImagingTests.Register();
             MeasureTests.Register();
