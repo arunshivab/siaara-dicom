@@ -120,6 +120,9 @@ internal sealed record InstallOptions
 
     /// <summary>Take every default without asking (the recovery key's check group is still typed back, D8).</summary>
     public bool AssumeDefaults { get; init; }
+
+    /// <summary>The Pezh-Vault onboarding file when the KEK goes under a vault root (Q59); null = the OS key store.</summary>
+    public string? VaultEnvFile { get; init; }
 }
 
 /// <summary>
@@ -215,7 +218,7 @@ internal static class Installer
             }
             else
             {
-                port = await SetUpKeysAndSettingsAsync(os, paths, type, address, input, output, undo).ConfigureAwait(false);
+                port = await SetUpKeysAndSettingsAsync(os, paths, type, address, o.VaultEnvFile, input, output, undo).ConfigureAwait(false);
                 if (port < 0)
                 {
                     undo.Run(output);
@@ -246,9 +249,23 @@ internal static class Installer
     }
 
     /// <summary>A new install's root key, key ring (recovery key typed back), settings and first audit line; the receiver port, or -1 when the recovery key was not confirmed.</summary>
-    private static async Task<int> SetUpKeysAndSettingsAsync(IOsInstall os, AppPaths paths, InstallType type, string address, TextReader input, TextWriter output, Undo undo)
+    private static async Task<int> SetUpKeysAndSettingsAsync(IOsInstall os, AppPaths paths, InstallType type, string address, string? vaultEnv,
+        TextReader input, TextWriter output, Undo undo)
     {
-        IKeyProvider root = os.CreateRootKey(paths, undo);
+        IKeyProvider osRoot = os.CreateRootKey(paths, undo);
+        IKeyProvider root = osRoot;
+        if (vaultEnv is not null)
+        {
+            // Q57/Q59: the OS key store keeps the app's signing key; the vault's data key is the root.
+            Core.Crypto.PezhVault.PezhVaultSettings vs = Core.Crypto.PezhVault.PezhVaultSettings.FromEnvFile(vaultEnv, out string pem);
+            root = Core.Crypto.PezhVault.PezhVaultProvider.Create(paths.KeyFolder, vs, pem, osRoot);
+            undo.Add("the Pezh-Vault files", () =>
+            {
+                File.Delete(Path.Combine(paths.KeyFolder, Core.Crypto.PezhVault.PezhVaultProvider.RootFileName));
+                File.Delete(Path.Combine(paths.KeyFolder, Core.Crypto.PezhVault.PezhVaultProvider.AppKeyFileName));
+            });
+            await output.WriteLineAsync("  Key-encryption key under the Pezh-Vault " + ((Core.Crypto.PezhVault.PezhVaultProvider)root).Describe + ".").ConfigureAwait(false);
+        }
         try
         {
             if (!await FirstRunSetup.EnsureKeyRingAsync(paths, root, input, output, interactive: true).ConfigureAwait(false))
@@ -260,7 +277,7 @@ internal static class Installer
                 File.Delete(paths.KeyRingFile);
                 File.Delete(KeyRing.MirrorPath(paths.KeyRingFile));
             });
-            os.FinishRootKey(paths, root, undo);
+            os.FinishRootKey(paths, osRoot, undo);
             using KeyRing ring = KeyRing.Open(paths.KeyRingFile, root);
             var files = new ProtectedFiles(ring);
             var settings = new SettingsStore(paths.SettingsFile, files);

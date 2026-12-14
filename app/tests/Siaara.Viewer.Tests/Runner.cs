@@ -179,6 +179,7 @@ internal static class Program
             AgentTests.Register();
             InstallTests.Register();
             MigrationTests.Register();
+            VaultTests.Register();
             StoreImportTests.Register();
             ImagingTests.Register();
             MeasureTests.Register();

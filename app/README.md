@@ -137,8 +137,32 @@ satisfied. Running the import again adds nothing twice.
   it uses the main network card's and records `receiver.address_fallback`; it never falls back to
   every interface.
 - The local web page listens on 127.0.0.1 only, at a new random port each start (an option fixes it).
-- **Outbound connections:** the agent makes none on its own in Step 1. It connects only to the PACS
-  and DICOMweb nodes you set up, when you search, retrieve or send.
+- **Outbound connections:** the agent makes none on its own, with one exception: when its key is
+  under a Pezh-Vault (below), it connects to that vault at start (to unwrap its root key once) and
+  when you rotate. Otherwise it connects only to the PACS and DICOMweb nodes you set up, when you
+  search, retrieve or send.
+
+### Pezh-Vault (LAN server mode)
+
+The key-encryption key can be kept under the hospital's Pezh-Vault instead of the computer's own key
+store. The vault makes one data key for the install (the root key) and keeps the only copy that is
+not wrapped; the agent keeps the wrapped text in `keys/vault-root.json`, unwraps it once at start
+and holds it in memory. The app's own signing key for the vault is kept wrapped by the OS key store
+in `keys/vault-app-key.enc`. Every answer from the vault is checked (its signature, instance, nonce
+and time) and the connection uses the vault's own CA only, with no proxy, through the vault's
+protected channel. When the vault cannot be reached at start, the data is locked (as above) until it
+can; receiving and logging go on.
+
+```
+siaara-agent vault-check --vault-env FILE        # talks to the vault, writes nothing
+siaara-agent install ... --key-store pezh-vault --vault-env FILE
+siaara-agent key-store pezh-vault --vault-env FILE   # move an install under the vault (agent stopped)
+siaara-agent key-store os                             # move it back
+```
+
+`FILE` is the vault's onboarding file (address, CA, app key, answer key). The recovery key works the
+same under a vault. The vault provider has been tested against a stand-in written from the same
+contract; a run against the real Pezhai test instance is still to come.
 
 ### Exit codes of `siaara-agent`
 

@@ -45,11 +45,11 @@ internal static class Program
             return args.Length == 0 ? Usage : 0;
         }
         string command = args[0];
-        string? sub = command == "recovery-key" && args.Length > 1 ? args[1] : null;
+        string? sub = command is "recovery-key" or "key-store" && args.Length > 1 ? args[1] : null;
         var rest = new List<string>(args.Skip(sub is null ? 1 : 2));
         string? dataDir = null, store = null, modeText = null;
         bool verbose = false, full = false, audit = false, yes = false;
-        string? typeText = null, addressText = null, firewallText = null, fromText = null;
+        string? typeText = null, addressText = null, firewallText = null, fromText = null, vaultEnv = null, keyStore = null;
         var positional = new List<string>();
         for (int i = 0; i < rest.Count; i++)
         {
@@ -65,6 +65,8 @@ internal static class Program
                 case "--type" when i + 1 < rest.Count && rest[i + 1] is "standard" or "single": typeText = rest[++i]; break;
                 case "--address" when i + 1 < rest.Count: addressText = rest[++i]; break;
                 case "--from" when i + 1 < rest.Count: fromText = rest[++i]; break;
+                case "--vault-env" when i + 1 < rest.Count: vaultEnv = rest[++i]; break;
+                case "--key-store" when i + 1 < rest.Count && rest[i + 1] is "os" or "pezh-vault": keyStore = rest[++i]; break;
                 case "--firewall" when i + 1 < rest.Count && rest[i + 1] is "yes" or "no": firewallText = rest[++i]; break;
                 default:
                     if (rest[i].StartsWith("--", StringComparison.Ordinal))
@@ -103,7 +105,18 @@ internal static class Program
                     Address = addressText == "every" ? "" : addressText,
                     Firewall = firewallText switch { "yes" => true, "no" => false, _ => null },
                     AssumeDefaults = yes,
+                    VaultEnvFile = keyStore == "pezh-vault" ? vaultEnv ?? "" : null,
                 }, Install.Installer.ForThisOs(), Console.In, Console.Out).ConfigureAwait(false);
+            case "vault-check" when vaultEnv is not null:
+                return await VaultCommands.CheckAsync(vaultEnv, Console.Out).ConfigureAwait(false);
+            case "key-store" when sub is "pezh-vault" && vaultEnv is not null || sub is "os":
+                if (await AgentRunsAsync(o).ConfigureAwait(false))
+                {
+                    await Console.Error.WriteLineAsync("Stop the agent first: it holds the current key in memory.").ConfigureAwait(false);
+                    return 1;
+                }
+                return sub == "os" ? await VaultCommands.ToOsAsync(o.Paths, Console.Out).ConfigureAwait(false)
+                    : await VaultCommands.ToVaultAsync(o.Paths, vaultEnv!, Console.Out).ConfigureAwait(false);
             case "import":
                 return await ImportCommand.RunAsync(fromText, yes,
                     either ? AgentProtocol.EndpointFor(AgentMode.Service, AppPaths.ForMachine()) : AgentProtocol.EndpointFor(o.Mode, o.Paths),
@@ -186,6 +199,12 @@ internal static class Program
           import [--from FOLDER] [--yes]
                        Import your data from an earlier version (default: your own data folder) into the agent. A
                        SIAARA admin runs it as the owner of that folder. The folder is only read, never changed.
+          install ... --key-store pezh-vault --vault-env FILE
+                       Install with the key-encryption key under a Pezh-Vault (FILE: the vault's onboarding file).
+          vault-check --vault-env FILE
+                       Check a Pezh-Vault: sign-in, data key, unwrap, rewrap, a refused wrong context. Writes nothing.
+          key-store pezh-vault --vault-env FILE | key-store os
+                       Move the key-encryption key under a Pezh-Vault, or back to the OS key store (agent stopped).
           uninstall    Remove the service, the firewall rule and empty groups. The data and its keys stay.
           start | stop | restart
                        Start, stop or restart the installed service (administrator / sudo).

@@ -28,7 +28,7 @@ public sealed class KeyRing : IKeyProvider, IDisposable
 
     private readonly Lock _gate = new();
     private readonly string _path;
-    private readonly IKeyProvider _root;
+    private IKeyProvider _root;
     private RingFile _file;
     private byte[]? _kek;
     private ECDiffieHellman? _writeOnlyPrivate;
@@ -287,6 +287,47 @@ public sealed class KeyRing : IKeyProvider, IDisposable
 
     /// <summary>Versions of earlier KEKs still kept in the ring (a rotation not finished yet).</summary>
     public IReadOnlyCollection<int> PreviousVersions => [.. _file.Previous.Keys];
+
+    /// <summary>
+    /// Moves the KEK to another root provider (the <c>key-store</c> command, Q59): the KEK is wrapped by the new
+    /// provider and the ring records it. The KEK itself, the recovery key and every file stay as they are.
+    /// </summary>
+    /// <param name="newRoot">The provider to wrap the KEK with from now on (must be available).</param>
+    /// <exception cref="KeyLockedException">The ring is locked or the new provider is not available.</exception>
+    public void ChangeRoot(IKeyProvider newRoot)
+    {
+        ArgumentNullException.ThrowIfNull(newRoot);
+        lock (_gate)
+        {
+            if (_kek is null)
+            {
+                throw new KeyLockedException("The data is locked: " + LockedReason + ".");
+            }
+            if (!newRoot.IsAvailable)
+            {
+                throw new KeyLockedException("The key store chosen for the key-encryption key is not available.");
+            }
+            var next = _file.Copy();
+            next.RootKeyId = newRoot.KeyId;
+            next.RootWrapped = newRoot.Wrap(_kek, RootContext(_file.KekId, _file.KekVersion));
+            // Checked before it is written: the new provider must give the KEK back.
+            byte[] back = newRoot.Unwrap(next.RootWrapped, RootContext(_file.KekId, _file.KekVersion));
+            try
+            {
+                if (!back.AsSpan().SequenceEqual(_kek))
+                {
+                    throw new CryptographicException("The new key store did not give the key back unchanged.");
+                }
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(back);
+            }
+            Save(_path, next);
+            _file = next;
+            _root = newRoot;
+        }
+    }
 
     /// <summary>Destroys the earlier KEK versions (call only after every data key was re-wrapped and verified).</summary>
     public void FinishRotation()

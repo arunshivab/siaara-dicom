@@ -434,6 +434,10 @@ public static class RootKeyProviders
         string rest = colon < 0 ? "" : keyId[(colon + 1)..];
         switch (kind)
         {
+            case "pezh-vault":
+                // The vault root (Q57): the rest is the OS store that keeps the app's signing key.
+                return PezhVault.PezhVaultProvider.Exists(keyFolder) && FromKeyId(rest, keyFolder) is { } appKeyStore
+                    ? PezhVault.PezhVaultProvider.Open(keyFolder, appKeyStore) : null;
             case "keyfile":
                 return KeyFileProvider.Create(Path.Combine(keyFolder, rest));
             case "systemd-credential":
