@@ -82,3 +82,21 @@ The Vulkan loader then chooses GPU drivers and layers from its own environment v
 (`VK_ICD_FILENAMES` / `VK_DRIVER_FILES`, `VK_LAYER_PATH`, `VK_ADD_LAYER_PATH`,
 `VK_INSTANCE_LAYERS`). Whoever controls the process environment therefore chooses the driver code
 that runs in the process: services that use GPU rendering should start with a clean environment.
+
+### OpenSSL 3 functions the toolkit calls (Linux)
+
+The toolkit resolves exactly these 77 functions from the system OpenSSL 3 (33 from `libcrypto.so.3`, 44
+from `libssl.so.3`) and calls no others. The list is the `SIAARA_SSL_SYM` lines of
+`src/net/tls_openssl.cpp`; when that file changes, this list changes with it. It lets an integrator
+or a VEX statement decide whether an OpenSSL vulnerability can be reached through SIAARA. The
+control calls are used only for: minimum / maximum protocol version, key-exchange groups, the
+SNI host name, adding chain certificates, the accept-moving-write-buffer mode, and the memory BIOs'
+end-of-data behaviour.
+
+- **Version and initialisation:** `OpenSSL_version_num`, `OpenSSL_version`, `OPENSSL_init_ssl`.
+- **Errors:** `ERR_get_error`, `ERR_error_string_n`, `ERR_clear_error`.
+- **Memory BIOs (the toolkit does its own socket I/O; OpenSSL never touches the socket):** `BIO_s_mem`, `BIO_new`, `BIO_free`, `BIO_read`, `BIO_write`, `BIO_ctrl`, `BIO_ctrl_pending`.
+- **TLS context and session:** `TLS_client_method`, `TLS_server_method`, `SSL_CTX_new`, `SSL_CTX_free`, `SSL_CTX_ctrl`, `SSL_CTX_set_options`, `SSL_CTX_set_cipher_list`, `SSL_CTX_set_ciphersuites`, `SSL_CTX_set_security_level`, `SSL_CTX_set_session_id_context`, `SSL_new`, `SSL_free`, `SSL_set_bio`, `SSL_set_connect_state`, `SSL_set_accept_state`, `SSL_do_handshake`, `SSL_read`, `SSL_write`, `SSL_get_error`, `SSL_shutdown`, `SSL_ctrl`, `SSL_version`, `SSL_get_current_cipher`, `SSL_CIPHER_get_protocol_id`.
+- **Certificates, keys and trust:** `SSL_CTX_set_verify`, `SSL_CTX_load_verify_file`, `SSL_CTX_set_default_verify_paths`, `SSL_CTX_use_certificate_chain_file`, `SSL_CTX_use_PrivateKey_file`, `SSL_CTX_use_certificate`, `SSL_CTX_use_PrivateKey`, `SSL_CTX_check_private_key`, `SSL_CTX_set_default_passwd_cb`, `SSL_CTX_set_default_passwd_cb_userdata`, `SSL_load_client_CA_file`, `SSL_CTX_set_client_CA_list`, `SSL_CTX_get_cert_store`, `SSL_CTX_get0_param`, `SSL_get0_param`, `SSL_set1_host`, `SSL_get_verify_result`, `SSL_get0_peer_certificate`, `SSL_get0_verified_chain`, `X509_VERIFY_PARAM_set1_ip_asc`, `X509_VERIFY_PARAM_set_flags`, `X509_VERIFY_PARAM_set_hostflags`, `X509_STORE_CTX_get_error`, `X509_STORE_CTX_set_error`, `X509_verify_cert_error_string`, `X509_get_signature_info`, `X509_get0_pubkey`, `X509_free`, `EVP_PKEY_get_bits`, `EVP_PKEY_get_base_id`, `EVP_PKEY_free`.
+- **Revocation (CRLs supplied by the product only; nothing is fetched):** `X509_STORE_add_crl`, `d2i_X509_CRL`, `X509_CRL_free`.
+- **PKCS#12 key files:** `d2i_PKCS12`, `PKCS12_parse`, `PKCS12_free`, `OPENSSL_sk_num`, `OPENSSL_sk_value`, `OPENSSL_sk_free`.
