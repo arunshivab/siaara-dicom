@@ -23,12 +23,14 @@
   Needs only Windows PowerShell 5.1, the GitHub CLI (gh, signed in) and the OpenSSH client that
   comes with Windows.
 
-  -NoAttestationOk (default: off) lets step 4 go on for a file that has no attestation bundle
-  attached and whose check against GitHub's attestation store fails for ANY reason (no
-  attestation, as in a private repository without GitHub Enterprise Cloud, or one that does not
-  verify); every such file is listed before you confirm. A file whose attached bundle does not
-  verify always stops the script. (R-266: narrowing this, and a substitute anchor for a private
-  repository, is open.)
+  -NoAttestationOk (default: off; R-266, Arun 14 Dec 2026) is for a PRIVATE repository only, where
+  GitHub makes no attestations without Enterprise Cloud. On a public repository any file without
+  an attestation that verifies stops the script, with or without the switch. In a private
+  repository the switch replaces the attestation by a substitute anchor that must hold in full:
+  the release.yml run for the tag succeeded on the tag's commit; every asset of the draft except
+  the .sig files was uploaded by github-actions[bot]; and the run's dist-* artifacts, downloaded
+  here, hold every file SHA256SUMS lists with the same SHA-256. A file whose attached bundle does
+  not verify always stops the script.
 
   -CheckSignersFile <path> only reads and checks a release-signers file (step 2) and exits; the
   CI runs it on the committed .github/release-signers so the parsing cannot break unnoticed (R-258).
@@ -166,17 +168,59 @@ foreach ($e in $entries) {
     if ($LASTEXITCODE -eq 0) { Write-Host "   $($e.Name): attestation verified (stored on GitHub)"; continue }
     $unchecked += $e.Name
 }
+$commit = (gh api "repos/$Repo/commits/$Tag" --jq .sha)
+if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { Fail "cannot read the commit of $Tag" }
+$anchorRun = $null
 if ($unchecked.Count -gt 0) {
     Write-Host "   No attestation could be checked for:" -ForegroundColor Yellow
     $unchecked | ForEach-Object { Write-Host "     $_" -ForegroundColor Yellow }
-    if (-not $NoAttestationOk) { Fail "files without a checked attestation (run again with -NoAttestationOk only if you know why they have none)" }
+    # R-266 (Arun, 14 Dec 2026, option b): the waiver is only for a private repository, where no
+    # attestation can exist without GitHub Enterprise Cloud. On a public repository a missing or
+    # failing attestation always stops.
+    $private = (gh api "repos/$Repo" --jq .private)
+    if ($LASTEXITCODE -ne 0) { Fail "cannot read whether $Repo is private" }
+    if ($private -ne "true") { Fail "$Repo is public, so these files must have an attestation that verifies: nothing is signed" }
+    if (-not $NoAttestationOk) { Fail "files without a checked attestation in a private repository (run again with -NoAttestationOk to check the substitute anchor instead)" }
+    Write-Host "   -NoAttestationOk: checking the substitute anchor instead (R-266)"
+    # (1) The release.yml run that made the draft: a push of the tag, successful, on the tag's commit.
+    # JSON is filtered here, not with --jq, so no quotes pass through Windows PowerShell 5.1's
+    # native-argument quoting.
+    $runsJson = (gh api "repos/$Repo/actions/workflows/release.yml/runs?event=push&branch=$Tag&per_page=50") -join "`n"
+    if ($LASTEXITCODE -ne 0) { Fail "cannot list the release.yml runs of $Tag" }
+    $run = @(($runsJson | ConvertFrom-Json).workflow_runs | Where-Object { $_.head_sha -eq $commit -and $_.conclusion -eq "success" }) | Select-Object -First 1
+    if (-not $run) { Fail "no successful release.yml run for $Tag on $commit: nothing is signed" }
+    $anchorRun = [string]$run.id
+    Write-Host "   release.yml run $anchorRun built $Tag on $commit"
+    # (2) Every asset of the draft other than signatures was uploaded by GitHub Actions.
+    $relJson = (gh api "repos/$Repo/releases?per_page=50") -join "`n"
+    if ($LASTEXITCODE -ne 0) { Fail "cannot read the releases of $Repo" }
+    $rel = @(($relJson | ConvertFrom-Json) | Where-Object { $_.tag_name -eq $Tag }) | Select-Object -First 1
+    if (-not $rel) { Fail "cannot find the draft release $Tag" }
+    $assetsToCheck = @($rel.assets | Where-Object { -not $_.name.EndsWith(".sig") })
+    if ($assetsToCheck.Count -eq 0) { Fail "the draft release $Tag has no assets" }
+    foreach ($a in $assetsToCheck) {
+        if ($a.uploader.login -ne "github-actions[bot]") { Fail "asset $($a.name) was uploaded by $($a.uploader.login), not by GitHub Actions" }
+    }
+    Write-Host "   all $($assetsToCheck.Count) assets were uploaded by github-actions[bot]"
+    # (3) The files the run built match SHA256SUMS: its dist-* artifacts, downloaded and hashed.
+    $runDir = Join-Path $dir "run-$anchorRun"
+    Run "gh run download $anchorRun --repo $Repo --pattern dist-* --dir `"$runDir`""
+    foreach ($e in $entries) {
+        $found = @(Get-ChildItem -LiteralPath $runDir -Recurse -File | Where-Object { $_.Name -ceq $e.Name })
+        if ($found.Count -eq 0) { Fail "$($e.Name) is not among the files release.yml run $anchorRun built" }
+        foreach ($f in $found) {
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $f.FullName).Hash.ToLower() -ne $e.Hash) {
+                Fail "$($e.Name) in release.yml run $anchorRun does not match SHA256SUMS"
+            }
+        }
+    }
+    Write-Host "   every file in SHA256SUMS matches what run $anchorRun built"
 }
 
 Write-Host "5. What you are about to sign"
-$commit = (gh api "repos/$Repo/commits/$Tag" --jq .sha)
-if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { Fail "cannot read the commit of $Tag" }
 Write-Host "   Release: $Repo $Tag (draft)"
 Write-Host "   Commit:  $commit"
+if ($anchorRun) { Write-Host "   Anchor:  release.yml run $anchorRun (no attestations: private repository, -NoAttestationOk)" }
 Write-Host "   Signer:  release@siaara $Fingerprint"
 foreach ($e in $entries) { Write-Host ("   {0}  {1}" -f $e.Hash, $e.Name) }
 Write-Host ("   {0}  SHA256SUMS" -f (Get-FileHash -Algorithm SHA256 -LiteralPath $sums).Hash.ToLower())

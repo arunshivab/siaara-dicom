@@ -419,11 +419,14 @@ Before anything is signed it:
 3. downloads `SHA256SUMS`, **every file it lists** (archives, SBOMs, the package) and the
    attestation bundles into `C:\Users\aruns\siaara-release-sign\0.1.0`, and checks every hash;
 4. checks the build provenance attestation of every archive, SBOM and the package (signer workflow
-   `release.yml`, source ref the tag, self-hosted runners refused). A file without an attached
-   bundle whose check against GitHub's attestation store fails stops the script unless you add
-   `-NoAttestationOk`; such files are listed first. Note: with `-NoAttestationOk` that check is
-   waived whatever the reason it failed (R-266, open). An attached bundle that does not verify
-   always stops it;
+   `release.yml`, source ref the tag, self-hosted runners refused). On a **public** repository a
+   file without an attestation that verifies always stops the script. On a **private**
+   repository (no attestations without GitHub Enterprise Cloud) add `-NoAttestationOk`: the
+   script then checks a substitute anchor instead, and every part must hold (R-266, 14 Dec 2026):
+   the `release.yml` run for the tag succeeded on the tag's commit; every asset of the draft
+   except the `.sig` files was uploaded by `github-actions[bot]`; and that run's `dist-*`
+   artifacts, downloaded, hold every file `SHA256SUMS` lists with the same SHA-256. An attached
+   bundle that does not verify always stops it;
 5. shows the tag, its commit, the signer and every hash.
 
 **Step 3.** Read what step 2 shows. If it is the release you mean, type the tag (`v0.1.0`) and press

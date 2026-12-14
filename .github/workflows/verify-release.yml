@@ -38,6 +38,7 @@ jobs:
     permissions:
       contents: write      # read the release; add the warning line to its notes on failure
       attestations: read   # gh attestation verify
+      actions: read        # R-266: the release.yml run and its artifacts (substitute anchor)
     env:
       RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
     steps:
@@ -103,9 +104,39 @@ jobs:
               elif [ "$REPO_PRIVATE" != "true" ]; then
                 gh attestation verify "dist/$f" "${common[@]}" > /dev/null || problems+=("$f has no attestation that verifies")
               else
-                echo "::warning::$f: no attestation bundle attached and the repository is private, so its attestation is not checked"
+                need_anchor=1
+                echo "$f: no attestation bundle attached and the repository is private: checked by the substitute anchor below (R-266)"
               fi
             done < dist/SHA256SUMS
+          fi
+          # R-266 (Arun, 14 Dec 2026, option b): in a private repository, where no attestation can
+          # exist, the release must be tied to the release workflow another way: the release.yml
+          # push run for the tag succeeded on the tag's commit, every non-.sig asset was uploaded
+          # by github-actions[bot], and that run's dist-* artifacts hold every file SHA256SUMS lists.
+          if [ "${need_anchor:-0}" = 1 ]; then
+            commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha) || commit=""
+            run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?event=push&branch=$RELEASE_TAG&per_page=50" \
+                       --jq "[.workflow_runs[] | select(.head_sha == \"$commit\" and .conclusion == \"success\")] | .[0].id // empty") || run_id=""
+            if [ -z "$commit" ] || [ -z "$run_id" ]; then
+              problems+=("no successful release.yml run for the tag's commit (substitute anchor)")
+            else
+              bad=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" \
+                      --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .assets[] | select(.name | endswith(\".sig\") | not) | select(.uploader.login != \"github-actions[bot]\") | .name") || bad="(release not readable)"
+              [ -z "$bad" ] || problems+=("assets not uploaded by GitHub Actions: $(echo $bad)")
+              mkdir -p run-artifacts
+              if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --pattern 'dist-*' --dir run-artifacts; then
+                while read -r h f; do
+                  f=${f#\*}
+                  m=$(find run-artifacts -type f -name "$f" -print -quit)
+                  if [ -z "$m" ] || [ "$(sha256sum "$m" | cut -d' ' -f1)" != "$h" ]; then
+                    problems+=("$f does not match what release.yml run $run_id built")
+                  fi
+                done < dist/SHA256SUMS
+              else
+                problems+=("the artifacts of release.yml run $run_id could not be downloaded")
+              fi
+              echo "substitute anchor: release.yml run $run_id on $commit"
+            fi
           fi
           if [ ${#problems[@]} -gt 0 ]; then
             printf '%s\n' "${problems[@]}" > problems.txt
