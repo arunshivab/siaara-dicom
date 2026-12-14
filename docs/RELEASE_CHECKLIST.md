@@ -112,8 +112,9 @@ None of these is decided by the tooling. Each has a default that applies if noth
       (private repository without Enterprise Cloud). Record which.
 - [ ] **Code signing status** recorded in the release notes: *not signed* (decision A4). The
       generated notes say so; do not remove the sentence.
-- [ ] Release notes read through, including the "Provenance and signatures" paragraph; publish
-      the draft.
+- [ ] Release notes read through, including the "Provenance and signatures" paragraph, **before
+      signing**: `sign-release.ps1` publishes the draft itself after a last check (R-274;
+      RELEASING.md, "Signing a release"). With `-NoPublish`, publish the draft at once by hand.
 
 ## F. After publishing
 

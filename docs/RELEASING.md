@@ -1,7 +1,8 @@
 # Releasing SIAARA
 
 Releases are built by `.github/workflows/release.yml` when a tag `v<version>` is pushed. The
-workflow produces a **draft** GitHub release; a maintainer reviews it and publishes it by hand.
+workflow produces a **draft** GitHub release; the owner reviews it, signs it on his own computer and
+the signing script publishes it (see "Signing a release").
 Nothing is built unless the gate passes (below): the tagged commit is on `main` and `ci.yml`
 passed on exactly that commit.
 The gates and the exact order of steps are in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md); this
@@ -438,8 +439,20 @@ Enter. Anything else stops the script with nothing signed.
 
 The script then verifies both signatures against the checked line, checks once more that the
 release is still a draft, and attaches the two `.sig` files (replacing older ones only if there
-are any). Then publish the draft on the releases page. A re-run of the release workflow removes
-the `.sig` files from the draft (they belong to the earlier files): sign again.
+are any).
+
+**It then publishes the draft itself** (R-274, 14 Dec 2026), so there is no gap between signing
+and publishing. Just before, it checks the draft one last time: still a draft; every asset other
+than the two signatures is the same asset (same id and name) as at its step 1 and was uploaded by
+`github-actions[bot]`; and the only `.sig` assets are the two it attached. Any difference stops
+it with the draft unpublished. It ends with the release's link: check that `verify-release` and
+`publish-package` go green on the Actions page.
+
+`-NoPublish` (default off) stops after attaching the signatures and leaves the draft for you to
+publish by hand on the releases page; then publish it at once.
+
+A re-run of the release workflow removes the `.sig` files from the draft (they belong to the
+earlier files): sign again.
 
 The CI job `release-signers` runs the script's own reading of `.github/release-signers`
 (`-CheckSignersFile`) on every push, so a change to the file or the script cannot break this

@@ -17,9 +17,16 @@
     6. signs Siaara.<label>.nupkg and SHA256SUMS (ssh-keygen asks for the passphrase, once per file);
     7. verifies both signatures against the checked signer line;
     8. checks again that the release is still a draft (R-253) and attaches
-       Siaara.<label>.nupkg.sig and SHA256SUMS.sig (replacing older ones only if they are there).
+       Siaara.<label>.nupkg.sig and SHA256SUMS.sig (replacing older ones only if they are there);
+    9. checks the draft one last time and publishes it (R-274, Arun 14 Dec 2026): still a draft;
+       every asset other than the two signatures is the same asset (same id and name) as before
+       step 3 and was uploaded by github-actions[bot]; the only .sig assets are the two just
+       attached. Any difference stops the script and leaves the draft unpublished.
   Nothing is signed before steps 1 to 5 have passed. SHA256SUMS lists every archive, so its
-  signature covers them. Then publish the draft by hand.
+  signature covers them.
+
+  -NoPublish (default: off, i.e. the script publishes) stops after step 8 and leaves the draft for
+  you to publish by hand. Publish it at once: verify-release re-checks it on publication.
   Needs only Windows PowerShell 5.1, the GitHub CLI (gh, signed in) and the OpenSSH client that
   comes with Windows.
 
@@ -44,6 +51,7 @@ param(
     [string]$Key = (Join-Path $HOME ".ssh\siaara-release"),
     [string]$WorkDir = (Join-Path $HOME "siaara-release-sign"),
     [switch]$NoAttestationOk,
+    [switch]$NoPublish,
     [string]$CheckSignersFile
 )
 $ErrorActionPreference = "Stop"
@@ -100,8 +108,19 @@ function Test-Draft {
     if ($isDraft -ne "true") { Fail "$Tag is already published: sign a draft only" }
 }
 
+# The draft's assets as one object each (a draft can't be read by its tag, so search the list).
+function Get-DraftAssets {
+    $json = (gh api "repos/$Repo/releases?per_page=100") -join "`n"
+    if ($LASTEXITCODE -ne 0) { Fail "cannot read the releases of $Repo" }
+    $r = @(($json | ConvertFrom-Json) | Where-Object { $_.tag_name -eq $Tag })
+    if ($r.Count -ne 1) { Fail "cannot find exactly one release $Tag" }
+    return @($r[0].assets)
+}
+
 Write-Host "1. Is $Tag still a draft?"
 Test-Draft
+# R-274: the assets as they are before anything is downloaded; step 9 requires the same ones.
+$before = @(Get-DraftAssets | Where-Object { -not $_.name.EndsWith(".sig") })
 
 $dir = Join-Path $WorkDir $Label
 if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
@@ -248,4 +267,26 @@ Run "gh release upload $Tag `"$pkg.sig`" `"$sums.sig`" --repo $Repo$clobber"
 
 Write-Host ""
 Write-Host "Done: $Tag carries Siaara.$Label.nupkg.sig and SHA256SUMS.sig, both verified." -ForegroundColor Green
-Write-Host "Next: check the draft at https://github.com/$Repo/releases and publish it."
+if ($NoPublish) {
+    Write-Host "-NoPublish: publish the draft at https://github.com/$Repo/releases now (verify-release re-checks it)."
+    exit 0
+}
+
+Write-Host "9. Last check of the draft, then publishing it"
+Test-Draft
+$now = @(Get-DraftAssets)
+$nowFiles = @($now | Where-Object { -not $_.name.EndsWith(".sig") })
+$nowSigs = @($now | Where-Object { $_.name.EndsWith(".sig") } | ForEach-Object { $_.name } | Sort-Object)
+$wantSigs = @("SHA256SUMS.sig", "Siaara.$Label.nupkg.sig" | Sort-Object)
+if (($nowSigs -join "|") -cne ($wantSigs -join "|")) { Fail "the draft's .sig assets are not exactly the two just attached: $($nowSigs -join ', '). Not published." }
+$key = { "{0}|{1}" -f $_.id, $_.name }
+$a = @($before | ForEach-Object $key | Sort-Object)
+$b = @($nowFiles | ForEach-Object $key | Sort-Object)
+if (($a -join "`n") -cne ($b -join "`n")) { Fail "the draft's assets changed after step 1 (added, removed or replaced). Not published." }
+foreach ($x in $nowFiles) {
+    if ($x.uploader.login -ne "github-actions[bot]") { Fail "asset $($x.name) was uploaded by $($x.uploader.login), not by GitHub Actions. Not published." }
+}
+Write-Host "   the same $($nowFiles.Count) assets as at step 1, all from GitHub Actions, plus the two signatures"
+Run "gh release edit $Tag --repo $Repo --draft=false"
+Write-Host "Published: https://github.com/$Repo/releases/tag/$Tag" -ForegroundColor Green
+Write-Host "verify-release and publish-package now run on GitHub; check both are green."
