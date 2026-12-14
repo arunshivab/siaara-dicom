@@ -384,6 +384,55 @@ internal static class AgentTests
             T.Check(KeyRing.VerifyRecovery(paths.KeyRingFile, rk)); // the printed recovery key still works
         });
 
+        T.Case("agent: until the user-side import exists, only an admin may browse folders or import from the viewer; a refusal imports nothing and is audited (Q60)", async () =>
+        {
+            string data = T.NewTempDir("agent-import-admin");
+            string dir = Path.Combine(data, "in");
+            SampleData.WriteCtSeries(dir, SampleData.Patient("IMPORT^ADMIN", "IA1"), 2, 32);
+            RunningViewer v = await ViewerHost.StartAsync(new HostOptions
+            {
+                DataDir = data,
+                MapStaticAssets = false,
+                Ring = TestKeys.Ring,
+                PeerCheck = false,
+                PerUserSettings = true,
+            }).ConfigureAwait(false);
+            await using (v.ConfigureAwait(false))
+            {
+                foreach (ViewerRole role in new[] { ViewerRole.Radiologist, ViewerRole.Technician, ViewerRole.Viewer })
+                {
+                    using (CurrentUser.Use(new SessionUser("u-" + role, "id-" + role, role)))
+                    {
+                        T.Check(!Siaara.Viewer.Web.ViewerRuntime.MayImport, role.ToString());
+                        T.Eq(Siaara.Viewer.Web.ViewerRuntime.ImportRoots().Count, 0);
+                        T.Eq(Siaara.Viewer.Web.ViewerRuntime.ImportSubFolders(data).Count, 0);
+                        bool refused = false;
+                        try
+                        {
+                            _ = v.Runtime.StartImport(new Core.Import.ImportRequest(dir));
+                        }
+                        catch (UnauthorizedAccessException)
+                        {
+                            refused = true;
+                        }
+                        T.Check(refused, role.ToString());
+                        T.Check(v.Runtime.Import.Current is null);
+                    }
+                }
+                T.Eq((await v.Runtime.Store.QueryStudiesAsync(new StudyQuery { Text = "IA1" }).ConfigureAwait(false)).Rows.Count, 0);
+                using (CurrentUser.Use(new SessionUser("carol", "u-carol", ViewerRole.Admin)))
+                {
+                    T.Check(Siaara.Viewer.Web.ViewerRuntime.MayImport);
+                    T.Check(Siaara.Viewer.Web.ViewerRuntime.ImportRoots().Count > 0);
+                    T.Check(Siaara.Viewer.Web.ViewerRuntime.ImportSubFolders(data).Count > 0);
+                    await v.Runtime.StartImport(new Core.Import.ImportRequest(dir)).Completion.ConfigureAwait(false);
+                }
+                T.Eq((await v.Runtime.Store.QueryStudiesAsync(new StudyQuery { Text = "IA1" }).ConfigureAwait(false)).Rows.Count, 1);
+            }
+            IReadOnlyList<AuditEntry> chain = AuditLog.ReadEntries(TestHost.AuditFile(data), TestKeys.Files);
+            T.Eq(chain.Count(e => e.Event == "import.start" && e.Outcome == AuditOutcome.Failure), 3);
+        });
+
         T.Case("agent: several users in one agent: own sessions, settings, annotations and jobs; machine settings and deletes for admins; sign-out ends only that user's sessions (B15-B19)", async () =>
         {
             string data = T.NewTempDir("agent-users");

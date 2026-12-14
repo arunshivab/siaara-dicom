@@ -315,13 +315,41 @@ public sealed class ViewerRuntime : IDisposable
 
     // Q17: deleting studies and patients is for admins only (whatever the editable matrix says, M3c). A user who is not
     // an admin is refused, and the refusal is audited.
-    private void RequireAdmin(string eventName, Dictionary<string, string> fields)
+    private void RequireAdmin(string eventName, Dictionary<string, string> fields, string what = "delete studies or patients")
     {
-        if (Core.Agent.CurrentUser.Value is { Role: not Core.Agent.ViewerRole.Admin })
+        if (!IsAdminOrAgent)
         {
             Audit.Append(eventName, AuditOutcome.Failure, fields, "only a SIAARA admin may do this");
-            throw new UnauthorizedAccessException("Only a SIAARA admin may delete studies or patients.");
+            throw new UnauthorizedAccessException("Only a SIAARA admin may " + what + ".");
         }
+    }
+
+    // True for an admin, and for the agent's own work (no user).
+    private static bool IsAdminOrAgent => Core.Agent.CurrentUser.Value is not { Role: not Core.Agent.ViewerRole.Admin };
+
+    /// <summary>
+    /// Q60 (Arun, 14 Dec 2026): the viewer's import picker and its import run as the agent's account, so until the user's
+    /// side reads the files and streams them to the agent (Step 2 or M3c), only a SIAARA admin may browse folders or
+    /// import from the viewer. In per-user and foreground modes the single owner is Admin (Q45), so nothing changes there.
+    /// </summary>
+    public static bool MayImport => IsAdminOrAgent;
+
+    /// <summary>The picker's starting points; empty for a user who may not import (Q60).</summary>
+    /// <returns>Paths.</returns>
+    public static IReadOnlyList<string> ImportRoots() => MayImport ? FolderBrowser.Roots() : [];
+
+    /// <summary>The picker's sub-folders of a folder; empty for a user who may not import (Q60).</summary>
+    /// <param name="path">Folder.</param>
+    /// <returns>Paths.</returns>
+    public static IReadOnlyList<string> ImportSubFolders(string path) => MayImport ? FolderBrowser.SubFolders(path) : [];
+
+    /// <summary>Starts an import from the viewer: admins only until Q60's user-side import exists; a refusal is audited.</summary>
+    /// <param name="request">What to import.</param>
+    /// <returns>The job.</returns>
+    public ImportJob StartImport(ImportRequest request)
+    {
+        RequireAdmin("import.start", new Dictionary<string, string> { ["inPlace"] = request is { IndexInPlace: true } ? "true" : "false" }, "import from the viewer");
+        return Import.Start(request);
     }
 
     // Plain words for an audit reason: the toolkit's status text or the exception type, never a message

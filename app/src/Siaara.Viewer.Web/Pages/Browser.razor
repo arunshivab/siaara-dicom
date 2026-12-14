@@ -37,7 +37,10 @@
         </div>
         <div class="actions">
             <button class="btn primary" disabled="@(!CanOpen)" @onclick="OpenSelected">Open</button>
-            <button class="btn" @onclick="() => _importOpen = true">Import</button>
+            @if (ViewerRuntime.MayImport)
+            {
+                <button class="btn" @onclick="() => _importOpen = true">Import</button>
+            }
             <button class="btn send" disabled="@(_source.Length > 0 || _selected is null)" @onclick="() => _sendOpen = true">Send</button>
             <button class="btn network" @onclick="() => _networkOpen = true">Network</button>
             <button class="btn activity-toggle" @onclick="() => _activityOpen = !_activityOpen">Activity@(_active > 0 ? " (" + _active.ToString(CultureInfo.InvariantCulture) + ")" : "")</button>

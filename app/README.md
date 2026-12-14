@@ -61,6 +61,11 @@ On Linux and macOS every SIAARA user is also in `siaara-agent` (a unix socket ha
 outside it is told "You may not use the SIAARA agent" (exit 6). On Windows a new group membership
 counts after the user signs out and in again.
 
+Admin-only for now: machine settings and network nodes, deleting studies and patients, and the viewer's
+**Import** button. The Import picker and the import itself run as the agent's account, so they could
+read folders the user can't (and not the user's own ones); until the import reads files on the user's
+side, only a SIAARA admin sees the button. In per-user and foreground modes the one owner is the admin.
+
 Users open SIAARA with `siaara-viewer`: it asks the agent for a single-use launch token and opens a
 browser window on a one-shot, owner-only page that is deleted after 60 seconds.
 
