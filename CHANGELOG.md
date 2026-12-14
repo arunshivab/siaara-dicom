@@ -122,7 +122,9 @@ C ABI version 1 (`SIAARA_ABI_VERSION`).
 
 ### Known limitations
 
-Stated plainly, so that nobody finds them by surprise.
+Stated plainly, so that nobody finds them by surprise. Each carries the ID of the published list
+of known anomalies (`SIA-0.1-nnn`), which also has the hazard and the mitigation for each, and the
+open findings of the release (`SIA-0.1-001` to `004`) that are not repeated here.
 
 **Not included**
 - `SIA-0.1-060` **Video codecs and JPEG XL**: MPEG-2, MPEG-4 AVC / H.264, HEVC / H.265 and JPEG XL pixel data
@@ -140,6 +142,16 @@ Stated plainly, so that nobody finds them by surprise.
 - `SIA-0.1-065` No audit trail (PS3.15 audit messages) and no user authentication: these are the product's.
 
 **Behaviour to know**
+- `SIA-0.1-005` **No list of the attributes written as UN.** Text with no exact DICOM JSON / XML
+  form is written as UN with its exact bytes (nothing is lost), but the toolkit does not return
+  which tags that happened to; a reader that ignores UN will not show them. Scan the output for
+  UN on text attributes, or choose the U+FFFD option (`SIAARA_JSON_REPLACE_UNDECODABLE`). The
+  list comes in 0.1.1.
+- `SIA-0.1-010` **The DICOMDIR writer does not write some newer record types** (for example PLAN,
+  MEASUREMENT, SURFACE SCAN, TRACT, ANNOTATION, and the root-level HANGING PROTOCOL and PALETTE
+  records); instances of those SOP classes get an IMAGE record. Fixed in 0.1.1.
+- `SIA-0.1-011` **Built from DICOM 2026d.** Attributes and SOP classes new in 2026e are unknown to
+  the dictionary: they are read as unknown and carried unchanged.
 - `SIA-0.1-022` **Three memory and reply limits of this release, to be fixed in 0.1.1:**
   (a) the C-GET SCU and `siaara-storescp` hold received instances in memory (they are not
   spooled to disk); (b) when decoding fails, a DICOMweb reply can be cut off after its 200 status
@@ -246,6 +258,9 @@ Stated plainly, so that nobody finds them by surprise.
   `src/store/`). CI builds and runs the full test suite on Windows x64 / x86 / ARM64 and macOS
   (both slices of the universal binary). Reproducibility of the archives has been verified on
   Linux only.
+- `SIA-0.1-081` **Certificate revocation on Linux uses supplied CRLs only.** OpenSSL fetches no CRLs
+  and does no OCSP; only CRLs given in PEM form are checked. Supply and refresh them, or use
+  short-lived certificates.
 - `SIA-0.1-082` **linux-arm64 release binaries carry no BTI / PAC marking**: the code is compiled with
   `-mbranch-protection=standard`, but the statically linked C/C++ runtime of the build image
   lacks the marking, so the linker drops the property for the whole binary. The other hardening
