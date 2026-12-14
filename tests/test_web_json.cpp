@@ -845,3 +845,25 @@ TEST_CASE("web/dicom json T-4: an item with its own character set gets ISO_IR 19
     CHECK_EQ(sq->items[2].inherited_charset(), "ISO_IR 192");
     CHECK_EQ(sq->items[0].inherited_charset(), "ISO_IR 192");
 }
+
+TEST_CASE("web/dicom json R-268 ESC counts as non-ASCII; R-269 the top level follows the scope rule") {
+    // R-268: an all-ASCII value holding ISO 2022 escapes, in an item whose term is ISO 2022 IR 87,
+    // must not keep that term (it would turn the escapes into a kanji).
+    auto d = dataset_from_json(
+        R"({"00321064":{"vr":"SQ","Value":[{"00080005":{"vr":"CS","Value":[null,"ISO 2022 IR 87"]},)"
+        R"("00081030":{"vr":"LO","Value":["\u001b$BM=\u001b(B"]}}]}})");
+    if (!d) std::fprintf(stderr, "  %s\n", d.error().message.c_str());
+    REQUIRE(d.is_ok());
+    const Element* sq = d->find(0x00321064);
+    REQUIRE(sq != nullptr);
+    CHECK_EQ(*sq->items[0].get_raw_string(0x00080005), "ISO_IR 192");
+    // R-269: top level ISO_IR 100 with only ASCII text of its own keeps its term when the non-ASCII
+    // text is only inside an item with its own term.
+    auto t = dataset_from_json(
+        R"({"00080005":{"vr":"CS","Value":["ISO_IR 100"]},"00100010":{"vr":"PN","Value":[{"Alphabetic":"Doe^John"}]},)"
+        R"("00321064":{"vr":"SQ","Value":[{"00080005":{"vr":"CS","Value":["GB18030"]},)"
+        R"("00100010":{"vr":"PN","Value":[{"Alphabetic":"王^小东"}]}}]}})");
+    REQUIRE(t.is_ok());
+    CHECK_EQ(*t->get_raw_string(0x00080005), "ISO_IR 100");
+    CHECK_EQ(*t->find(0x00321064)->items[0].get_raw_string(0x00080005), "ISO_IR 192");
+}

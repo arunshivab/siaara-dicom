@@ -158,7 +158,9 @@ Status make_plan(Family f, const StreamHeader& h, const PixelInfo& info, unsigne
     const std::string where = "frame " + std::to_string(frame) + ": ";
     if (h.width < cols || height < rows)
         return Status(Errc::Malformed, where + "codestream image " + size_text(h.width, height) +
-                                           " is smaller than Columns x Rows " + size_text(cols, rows));
+                                           (h.width > cols || height > rows ? " does not fit Columns x Rows "
+                                                                            : " is smaller than Columns x Rows ") +
+                                           size_text(cols, rows));  // R-270
     // Cropping decodes the whole codestream into scratch: only a small margin is accepted, so a
     // tiny codestream cannot make a small image cost the memory and time of a huge one (R-055).
     if (static_cast<std::uint64_t>(h.width) > std::uint64_t{max_crop} * cols ||

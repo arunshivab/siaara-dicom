@@ -680,3 +680,30 @@ TEST_CASE("web/D1 text with no exact text form is written as UN with its exact b
     REQUIRE(web::dataset_to_json(ds, out, replace).is_ok());
     CHECK(out.find("M\xEF\xBF\xBDller") != std::string::npos);
 }
+
+TEST_CASE("web/R13-1 an odd-length UI with its NUL pad stays UI in XML; R13-2 strict XML refuses text XML cannot carry") {
+    Dataset ds;
+    // CT Image Storage: 25 characters, stored with its standard trailing NUL (PS3.5 6.2).
+    (void)ds.set_bytes(tags::SOPClassUID, VR::UI, Bytes::copy_of("1.2.840.10008.5.1.4.1.1.2\0", 26));
+    std::string xml;
+    REQUIRE(web::dataset_to_xml(ds, xml).is_ok());
+    CHECK(xml.find("vr=\"UI\"") != std::string::npos);
+    CHECK(xml.find("<Value number=\"1\">1.2.840.10008.5.1.4.1.1.2</Value>") != std::string::npos);
+    CHECK(xml.find("InlineBinary") == std::string::npos);
+    // A NUL inside the value is still not text XML can carry: UN by default.
+    Dataset bad;
+    (void)bad.set_bytes(0x00081030, VR::LO, Bytes::copy_of("ab\x01" "cd", 5));
+    std::string out;
+    REQUIRE(web::dataset_to_xml(bad, out).is_ok());
+    CHECK(out.find("vr=\"UN\"") != std::string::npos);
+    // Strict: refused, never written as U+FFFD.
+    web::ModelWriteOptions strict;
+    strict.strict_charset = true;
+    out.clear();
+    const Status s = web::dataset_to_xml(bad, out, strict);
+    CHECK(!s.is_ok());
+    CHECK(s.message.find("(0008,1030)") != std::string::npos);
+    // The padded UI is fine in strict mode too.
+    out.clear();
+    CHECK(web::dataset_to_xml(ds, out, strict).is_ok());
+}

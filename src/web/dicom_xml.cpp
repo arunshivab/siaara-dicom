@@ -187,6 +187,10 @@ private:
         std::string decoded;
         if (!detail::decode_value(e.value.as_chars(), vr, cs, opt_.strict_charset, decoded))
             return Status(Errc::Unsupported, "text cannot be converted to UTF-8 from its character set in " + detail::tag_text(e.tag), 0, e.tag);
+        // R13-2: strict never changes a value, so text XML 1.0 cannot carry (C0 controls other than
+        // TAB, LF and CR; U+FFFE; U+FFFF) is refused in strict mode instead of written as U+FFFD.
+        if (opt_.strict_charset && detail::text_has_no_exact_form(e.value.as_chars(), vr, cs, true))
+            return Status(Errc::Unsupported, "text has no exact XML 1.0 form in " + detail::tag_text(e.tag), 0, e.tag);
         const auto values = detail::split_values(decoded, vr);
         for (std::size_t i = 0; i < values.size(); ++i) {
             const auto v = values[i];

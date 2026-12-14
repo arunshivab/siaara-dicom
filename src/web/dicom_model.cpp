@@ -153,12 +153,16 @@ bool text_has_no_exact_form(std::string_view raw, VR vr, const Charset& cs, bool
     std::string d;
     if (!decode_value(raw, vr, cs, true, d)) return true;
     if (!for_xml) return false;
-    for (std::size_t i = 0; i < d.size(); ++i) {
-        const auto c = static_cast<unsigned char>(d[i]);
-        if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') return true;
-        if (c == 0xEF && i + 2 < d.size() && static_cast<unsigned char>(d[i + 1]) == 0xBF &&
-            (static_cast<unsigned char>(d[i + 2]) == 0xBE || static_cast<unsigned char>(d[i + 2]) == 0xBF))
-            return true;
+    // R13-1: check the values as the XML writer emits them, after the VR's padding is removed
+    // (the trailing NUL of an odd-length UI, trailing spaces of the other VRs), not the raw value.
+    for (const std::string_view v : split_values(d, vr)) {
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            const auto c = static_cast<unsigned char>(v[i]);
+            if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') return true;
+            if (c == 0xEF && i + 2 < v.size() && static_cast<unsigned char>(v[i + 1]) == 0xBF &&
+                (static_cast<unsigned char>(v[i + 2]) == 0xBE || static_cast<unsigned char>(v[i + 2]) == 0xBF))
+                return true;
+        }
     }
     return false;
 }
@@ -397,8 +401,10 @@ bool parse_encapsulated_stream(const std::vector<std::uint8_t>& data, std::vecto
 }
 
 namespace {
-// True when a text element that uses the character set holds a byte >= 0x80 in `ds` itself or in
-// an item below it that has no (0008,0005) of its own (an item with its own is a scope of its own).
+// True when a text element that uses the character set holds a byte >= 0x80, or an ESC (0x1B, R-268:
+// all-ASCII ISO 2022 escapes would otherwise be reinterpreted under a kept ISO 2022 term), in `ds`
+// itself or in an item below it that has no (0008,0005) of its own (an item with its own is a scope
+// of its own).
 bool scope_has_non_ascii(const Dataset& ds) {
     std::vector<const Dataset*> todo{&ds};
     while (!todo.empty()) {
@@ -412,7 +418,7 @@ bool scope_has_non_ascii(const Dataset& ds) {
             }
             if (!charset::vr_uses_character_set(e.vr)) continue;
             for (std::uint8_t b : e.value.span())
-                if (b >= 0x80) return true;
+                if (b >= 0x80 || b == 0x1B) return true;
         }
     }
     return false;
@@ -420,15 +426,22 @@ bool scope_has_non_ascii(const Dataset& ds) {
 }  // namespace
 
 void apply_utf8_charset(Dataset& ds, bool any_non_ascii) {
-    if (!any_non_ascii) return;
-    const auto raw = ds.get_raw_string(tags::SpecificCharacterSet);
-    if (!raw || trim_value(*raw, VR::CS) != "ISO_IR 192") (void)ds.set_string(tags::SpecificCharacterSet, VR::CS, "ISO_IR 192");
+    (void)any_non_ascii;  // decided from the data itself below (R-268: ESC counts too)
+    bool changed = false;
+    // R-269: the top level follows the same scope rule as items: ISO_IR 192 only when its own text
+    // (or that of items inheriting from it) came in non-ASCII.
+    if (scope_has_non_ascii(ds)) {
+        const auto raw = ds.get_raw_string(tags::SpecificCharacterSet);
+        if (!raw || trim_value(*raw, VR::CS) != "ISO_IR 192") {
+            (void)ds.set_string(tags::SpecificCharacterSet, VR::CS, "ISO_IR 192");
+            changed = true;
+        }
+    }
     // T-4 (14 Dec 2026): the readers hand every text value over as UTF-8, also inside a sequence
     // item that carries its own (0008,0005). Such an item whose text (its own, or that of items
     // inheriting from it) holds non-ASCII bytes gets ISO_IR 192 too, so the term describes the
     // bytes; an item whose text is all ASCII keeps its term. The text itself is never changed.
     std::vector<Dataset*> todo{&ds};
-    bool changed = false;
     while (!todo.empty()) {
         Dataset* d = todo.back();
         todo.pop_back();

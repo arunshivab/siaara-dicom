@@ -1,6 +1,7 @@
 // Regression tests for the 2026-11-09 security review, core parser findings (R-001, R-002).
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -181,8 +182,14 @@ TEST_CASE("R-002: 1M elements in descending tag order parse in linear-ish time")
     const auto secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     REQUIRE(r);
     CHECK_EQ(r->size(), std::size_t{kN});
-    // Quadratic insertion takes hours here; sorting once takes well under a second (sanitizers: a few).
-    CHECK(secs < 20.0);
+    std::printf("  R-002: 1M descending elements parsed in %.3f s\n", secs);
+    // Sorting once takes about 0.25 s in a Release build and about 4 s under ASan+UBSan (Debug).
+    // The quadratic insert this guards against takes about an hour here (80,000 elements through
+    // Dataset::put already take 22.5 s in Release), so ctest's --timeout stops it long before any
+    // limit below matters. The limit is kept wide (30x the sanitizer time, ~500x Release) so that
+    // a runner which stalls for a while is not reported as a failure: the hosted macos-15-intel
+    // runner missed 20 s once (a3319b4, 14 Dec 2026) and passed on a re-run.
+    CHECK(secs < 120.0);
     const auto& els = r->elements();
     bool ascending = true;
     for (std::size_t i = 1; i < els.size(); ++i)
