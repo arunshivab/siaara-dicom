@@ -7,174 +7,258 @@ using System.Text;
 namespace Siaara.Viewer.Core.Crypto.PezhVault;
 
 /// <summary>
-/// Every wire detail of the Pezh-Vault API the viewer depends on, in one place (coordinator, 14 Dec 2026: "the
-/// unchecked names isolated in one place"). Source: claude/app/pezh-vault-reply-2026-12-14.md (Pezhai design documents
-/// PZH-DES-002, 004, 009, 010 as relayed by the Vault chat).
-/// <para>
-/// <b>CHECKED</b> marks what that reply states, including the field names and the signed-answer text the Vault chat
-/// confirmed at 01:10 IST from the rc4 client (relayed 14 Dec, 09:50 IST). <b>UNCHECKED</b> marks what it still does
-/// not state (header names other than the signature's, the time format, the error body, the sign-in answer's token
-/// field, the protected channel's record format, the onboarding file): those are the App chat's reading, asked of the
-/// Vault chat on 14 Dec, and must be confirmed before use with a real vault. Nothing outside this file names a header,
-/// field, label or format.
-/// </para>
+/// Every wire detail of the Pezh-Vault API the viewer depends on, in one place. Source:
+/// claude/app/pezh-vault-wire-answers-2026-12-14.md (the Vault chat, from the rc4 Pezhai.Client source; the channel
+/// crypto from the rc3 bundle's compiled client), which supersedes the matching parts of
+/// claude/app/pezh-vault-reply-2026-12-14.md. Everything here is CONFIRMED by that answer except the two items marked
+/// UNCONFIRMED (the Pezhai-Client header's value and the nonce's length).
 /// </summary>
 internal static class PezhVaultWire
 {
-    // ---- Paths (CHECKED) -----------------------------------------------------------------------------------------
+    // ---- Paths ----------------------------------------------------------------------------------------------------
 
-    /// <summary>Sign-in. CHECKED.</summary>
     public const string SignInPath = "/v1/auth/sign-in";
 
-    /// <summary>A new data key under a vault key. CHECKED.</summary>
-    public static string DataKeyPath(string keyName) => "/v1/keys/" + EscapeKeyName(keyName) + "/data-key";
+    public static string DataKeyPath(string keyName) => "/v1/keys/" + Escape(keyName) + "/data-key";
 
-    /// <summary>Unwrap. CHECKED.</summary>
-    public static string UnwrapPath(string keyName) => "/v1/keys/" + EscapeKeyName(keyName) + "/unwrap";
+    public static string UnwrapPath(string keyName) => "/v1/keys/" + Escape(keyName) + "/unwrap";
 
-    /// <summary>Rewrap. CHECKED.</summary>
-    public static string RewrapPath(string keyName) => "/v1/keys/" + EscapeKeyName(keyName) + "/rewrap";
+    public static string RewrapPath(string keyName) => "/v1/keys/" + Escape(keyName) + "/rewrap";
 
-    // A key name such as "siaara/store-kek" keeps its slash in the path. UNCHECKED: whether the slash is sent as is or
-    // escaped; the reply writes {name} with the name "siaara/store-kek".
-    private static string EscapeKeyName(string keyName) =>
-        string.Join('/', keyName.Split('/').Select(Uri.EscapeDataString));
+    // The key name's slash stays a path separator ("siaara/store-kek"); the target is signed exactly as sent.
+    private static string Escape(string keyName)
+    {
+        ArgumentNullException.ThrowIfNull(keyName);
+        return string.Join('/', keyName.Split('/').Select(Uri.EscapeDataString));
+    }
 
-    // ---- Request and answer fields -------------------------------------------------------------------------------
+    // ---- Request headers ----------------------------------------------------------------------------------------
 
-    /// <summary>Sign-in request: the compact JWS. CHECKED.</summary>
-    public const string AssertionField = "assertion";
-
-    /// <summary>Sign-in answer: the bearer token. UNCHECKED (reply says "an opaque token").</summary>
-    public const string TokenField = "token";
-
-    /// <summary>Sign-in answer: lifetime in seconds. CHECKED.</summary>
-    public const string ExpiresInField = "expiresInSeconds";
-
-    /// <summary>Sign-in answer: the vault's channel public key (JWK). UNCHECKED (reply: "ECDH ..." without the field).</summary>
-    public const string ServerEpkField = "epk";
-
-    /// <summary>Data-key request fields. CHECKED.</summary>
-    public const string BitsField = "bits", IncludePlaintextField = "includePlaintext", ContextField = "context";
-
-    /// <summary>Data-key answer fields. CHECKED.</summary>
-    public const string WrappedKeyField = "wrappedKey", PlaintextKeyField = "plaintextKey", KeyInfoField = "key";
-
-    /// <summary>Unwrap / rewrap request: the wrapped text (context optional, AES-GCM associated data). CHECKED.</summary>
-    public const string UnwrapRequestWrappedField = "wrappedKey";
-
-    /// <summary>Unwrap answer: the key, base64url. CHECKED. (The "key" member is not relied on in unwrap / rewrap answers.)</summary>
-    public const string UnwrapResultKeyField = "plaintextKey";
-
-    /// <summary>Rewrap answer: the new wrapped text under the newest key version. CHECKED.</summary>
-    public const string RewrapResultWrappedField = "wrappedKey";
-
-    /// <summary>Error answer: {"error":{"code":"SEALED","message":"..."}}. UNCHECKED.</summary>
-    public const string ErrorField = "error", ErrorCodeField = "code", ErrorMessageField = "message";
-
-    /// <summary>Retryable error codes. CHECKED.</summary>
-    public static readonly IReadOnlySet<string> RetryableCodes = new HashSet<string>(StringComparer.Ordinal) { "SEALED", "UNAVAILABLE", "UPGRADE_PENDING" };
-
-    /// <summary>The permanent "bad request" code (wrong context among others). CHECKED.</summary>
-    public const string BadRequestCode = "BAD_REQUEST";
-
-    // ---- Sign-in assertion (CHECKED except epk's form) --------------------------------------------------------------
-
-    /// <summary>Longest assertion lifetime (exp - iat). CHECKED: at most 60 s.</summary>
-    public const int AssertionLifetimeSeconds = 60;
-
-    /// <summary>Sign in again at this share of the token's lifetime. CHECKED: about two-thirds.</summary>
-    public const double RenewAtShare = 2.0 / 3.0;
-
-    /// <summary>The epk claim is a public JWK {kty, crv, x, y}. UNCHECKED (JWK is JOSE's form; the reply only says "a fresh P-256 public key").</summary>
-    public const string ClientEpkClaim = "epk";
-
-    // ---- Signed answers --------------------------------------------------------------------------------------------
-
-    /// <summary>Header the client sends its random nonce in. UNCHECKED (named after the confirmed Pezhai-Signature).</summary>
+    /// <summary>The client's fresh nonce for each request.</summary>
     public const string NonceHeader = "Pezhai-Nonce";
 
-    /// <summary>Header carrying the request id (the client's, echoed). UNCHECKED.</summary>
-    public const string RequestIdHeader = "Pezhai-Request-Id";
+    /// <summary>The client's name. UNCONFIRMED: its value (the answer names the header only).</summary>
+    public const string ClientHeader = "Pezhai-Client";
 
-    /// <summary>The signature header. CHECKED.</summary>
+    /// <summary>The value sent in <see cref="ClientHeader"/>. UNCONFIRMED.</summary>
+    public const string ClientName = "siaara-viewer/1";
+
+    /// <summary>Bytes of randomness in a nonce (sent base64url). UNCONFIRMED: the length.</summary>
+    public const int NonceBytes = 16;
+
+    /// <summary>The per-request proof on a channel session: "t=&lt;unix seconds&gt;; mac=&lt;base64url&gt;".</summary>
+    public const string ProofHeader = "Pezhai-Proof";
+
+    // ---- The answer envelope ---------------------------------------------------------------------------------------
+
+    /// <summary>Envelope members of every answer body.</summary>
+    public const string RequestIdField = "requestId", NodeField = "node", NonceField = "nonce", ServerTimeField = "serverTime",
+        InstanceField = "instance", ResultField = "result", ErrorField = "error";
+
+    /// <summary>Error members: {code, message, retryable, retryAfterSeconds?}; result is null.</summary>
+    public const string ErrorCodeField = "code", ErrorMessageField = "message", ErrorRetryableField = "retryable", ErrorRetryAfterField = "retryAfterSeconds";
+
+    /// <summary>Retryable error codes (the error's own "retryable" also counts).</summary>
+    public static readonly IReadOnlySet<string> RetryableCodes = new HashSet<string>(StringComparer.Ordinal) { "SEALED", "UNAVAILABLE", "UPGRADE_PENDING" };
+
+    public const string BadRequestCode = "BAD_REQUEST";
+
+    /// <summary>The only answer header: "kid=&lt;answer key id&gt;; sig=&lt;base64url P1363&gt;".</summary>
     public const string SignatureHeader = "Pezhai-Signature";
 
-    /// <summary>Answer headers for the node and the server time. UNCHECKED.</summary>
-    public const string NodeHeader = "Pezhai-Node", TimeHeader = "Pezhai-Server-Time";
-
-    /// <summary>The label line that starts the signed text. CHECKED (DES-004 §6.1).</summary>
     public const string AnswerLabel = "pezhai-answer-v1";
 
-    /// <summary>Largest gap between the vault's clock and ours. CHECKED: 2 minutes.</summary>
     public static readonly TimeSpan MaxClockSkew = TimeSpan.FromMinutes(2);
 
     /// <summary>
-    /// The signed text of an answer. CHECKED (DES-004 §6.1): label, instance, node, request id, the nonce sent, HTTP
-    /// method, the request target exactly as sent (path and query, not decoded), HTTP status, server time, and the
-    /// base64url SHA-256 of the body, joined by "\n". (The reply calls this "nine lines" but lists ten items; the ten
-    /// listed are used.) UNCHECKED: no trailing newline; the status as a decimal number.
+    /// The signed text: ten lines joined by "\n", no trailing newline - the label, instance, node, requestId, the nonce
+    /// sent, the method upper-case, the request target exactly as sent, the status as a decimal number, the serverTime
+    /// string exactly as in the body, and base64url(SHA-256(raw response bytes)).
     /// </summary>
     public static byte[] AnswerSignedText(string instance, string node, string requestId, string nonce, string method,
-        string target, int status, string serverTime, ReadOnlySpan<byte> body) =>
-        Encoding.UTF8.GetBytes(string.Join('\n', AnswerLabel, instance, node, requestId, nonce, method, target,
-            status.ToString(CultureInfo.InvariantCulture), serverTime, B64Url(SHA256.HashData(body))));
+        string target, int status, string serverTime, ReadOnlySpan<byte> rawBody)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        return Encoding.UTF8.GetBytes(string.Join('\n', AnswerLabel, instance, node, requestId, nonce, method.ToUpperInvariant(), target,
+            status.ToString(CultureInfo.InvariantCulture), serverTime, B64Url(SHA256.HashData(rawBody))));
+    }
 
-    /// <summary>The server time header's form: RFC 3339 UTC. UNCHECKED.</summary>
+    /// <summary>Parses "kid=...; sig=..." into its two parts, or null.</summary>
+    public static (string Kid, byte[] Signature)? ParseSignatureHeader(string? value)
+    {
+        if (value is null)
+        {
+            return null;
+        }
+        string? kid = null, sig = null;
+        foreach (string part in value.Split(';'))
+        {
+            string p = part.Trim();
+            int eq = p.IndexOf('=', StringComparison.Ordinal);
+            if (eq <= 0)
+            {
+                continue;
+            }
+            string name = p[..eq].Trim(), v = p[(eq + 1)..].Trim();
+            if (name == "kid")
+            {
+                kid = v;
+            }
+            else if (name == "sig")
+            {
+                sig = v;
+            }
+        }
+        try
+        {
+            return kid is null || sig is null ? null : (kid, FromB64Url(sig));
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The server time string read as UTC (it is signed as the string).</summary>
     public static bool TryParseServerTime(string text, out DateTimeOffset time) =>
         DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out time);
 
-    /// <summary>The signature: ECDSA P-256 over SHA-256, IEEE P1363 (r||s). CHECKED; its text encoding in the header (base64url) UNCHECKED.</summary>
-    public const DSASignatureFormat SignatureFormat = DSASignatureFormat.IeeeP1363FixedFieldConcatenation;
+    // ---- Sign-in -------------------------------------------------------------------------------------------------
 
-    // ---- Protected channel (PZH-DES-010). All UNCHECKED beyond "epk, ECDH, HKDF-SHA-256, AES-256-GCM records, a
-    // per-request proof". ------------------------------------------------------------------------------------------
+    public const string AssertionField = "assertion", TokenField = "token", ExpiresInField = "expiresInSeconds", ChannelField = "channel";
 
-    /// <summary>Content type of a protected body. UNCHECKED.</summary>
-    public const string SealedContentType = "application/pzh-sealed+json";
+    /// <summary>Assertion lifetime: exp = iat + 30.</summary>
+    public const int AssertionLifetimeSeconds = 30;
 
-    /// <summary>Protected body fields: {"seq": n, "ct": base64url(ciphertext || tag)}. UNCHECKED.</summary>
-    public const string SealedSeqField = "seq", SealedCiphertextField = "ct";
+    /// <summary>Bytes of randomness in jti (sent base64url).</summary>
+    public const int JtiBytes = 18;
 
-    /// <summary>Header carrying the per-request proof. UNCHECKED.</summary>
-    public const string ProofHeader = "Pzh-Proof";
+    public const double RenewAtShare = 2.0 / 3.0;
 
-    /// <summary>HKDF salt: SHA-256 of the sign-in assertion's jti. UNCHECKED.</summary>
-    public static byte[] ChannelSalt(string jti) => SHA256.HashData(Encoding.UTF8.GetBytes(jti));
-
-    /// <summary>HKDF info strings for the three channel keys. UNCHECKED.</summary>
-    public static readonly byte[] InfoClientToVault = "PZH-DES-010 c2v"u8.ToArray(),
-        InfoVaultToClient = "PZH-DES-010 v2c"u8.ToArray(), InfoProof = "PZH-DES-010 proof"u8.ToArray();
-
-    /// <summary>GCM nonce: 4 bytes of direction (0 client to vault, 1 vault to client) then the 8-byte sequence, big-endian. UNCHECKED.</summary>
-    public static byte[] RecordNonce(bool fromVault, long seq)
+    /// <summary>A P-256 public point as sent: the 65-byte uncompressed point 04 | X | Y.</summary>
+    public static byte[] RawPoint(ECParameters p)
     {
-        byte[] n = new byte[12];
-        n[3] = fromVault ? (byte)1 : (byte)0;
-        System.Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(n.AsSpan(4), seq);
-        return n;
+        byte[] b = new byte[65];
+        b[0] = 4;
+        p.Q.X.AsSpan().CopyTo(b.AsSpan(1, 32));
+        p.Q.Y.AsSpan().CopyTo(b.AsSpan(33, 32));
+        return b;
     }
 
-    /// <summary>Associated data of a record: method, target and sequence, joined by newlines. UNCHECKED.</summary>
-    public static byte[] RecordAssociatedData(string method, string target, long seq) =>
-        Encoding.UTF8.GetBytes(method.ToUpperInvariant() + "\n" + target + "\n" + seq.ToString(CultureInfo.InvariantCulture));
+    /// <summary>The ECParameters of a 65-byte uncompressed point.</summary>
+    public static ECParameters FromRawPoint(ReadOnlySpan<byte> point)
+    {
+        if (point.Length != 65 || point[0] != 4)
+        {
+            throw new CryptographicException("Not an uncompressed P-256 point.");
+        }
+        return new ECParameters { Curve = ECCurve.NamedCurves.nistP256, Q = new ECPoint { X = point.Slice(1, 32).ToArray(), Y = point.Slice(33, 32).ToArray() } };
+    }
 
-    /// <summary>The proof: HMAC-SHA256 with the proof key over method, target, request id, nonce and sequence. UNCHECKED.</summary>
-    public static byte[] Proof(ReadOnlySpan<byte> proofKey, string method, string target, string requestId, string nonce, long seq) =>
-        HMACSHA256.HashData(proofKey, Encoding.UTF8.GetBytes(string.Join('\n', method.ToUpperInvariant(), target, requestId, nonce,
-            seq.ToString(CultureInfo.InvariantCulture))));
+    /// <summary>The channel's binding: base64url(SHA-256(EC | ES)), checked before anything else in result.channel.</summary>
+    public static string ChannelBind(ReadOnlySpan<byte> clientPoint, ReadOnlySpan<byte> vaultPoint) =>
+        B64Url(SHA256.HashData([.. clientPoint, .. vaultPoint]));
 
-    // ---- Onboarding (state/siaara-test-vault.env). All UNCHECKED beyond "address, CA file, app key file, public answer key". ----
+    // ---- Protected channel ----------------------------------------------------------------------------------------
 
-    /// <summary>KEY=VALUE names in the onboarding env file. UNCHECKED.</summary>
-    public const string EnvUrl = "PEZHAI_URL", EnvCaFile = "PEZHAI_CA_FILE", EnvAppKeyFile = "PEZHAI_APP_KEY_FILE",
-        EnvAnswerKey = "PEZHAI_ANSWER_KEY", EnvAnswerKeyFile = "PEZHAI_ANSWER_KEY_FILE", EnvInstance = "PEZHAI_INSTANCE",
-        EnvApp = "PEZHAI_APP", EnvKid = "PEZHAI_KID", EnvKey = "PEZHAI_KEY";
+    /// <summary>The channel's three keys.</summary>
+    internal sealed record ChannelKeys(byte[] Request, byte[] Response, byte[] Proof);
 
-    /// <summary>Base64url without padding (JOSE). CHECKED for JWS and the data-key fields.</summary>
+    /// <summary>
+    /// salt = SHA-256(ASCII(jti)); prk = HMAC-SHA256(salt, shared secret); each key = HKDF-Expand(SHA-256, prk, 32, info)
+    /// with info = "pezhai-channel-v1" 00 label 00 instance 00 node 00 appId 00 EC ES SHA-256(assertion as sent).
+    /// </summary>
+    public static ChannelKeys DeriveChannelKeys(ReadOnlySpan<byte> shared, string jti, string instance, string node, string appId,
+        ReadOnlySpan<byte> clientPoint, ReadOnlySpan<byte> vaultPoint, string assertion)
+    {
+        ArgumentNullException.ThrowIfNull(jti);
+        ArgumentNullException.ThrowIfNull(assertion);
+        byte[] salt = SHA256.HashData(Encoding.ASCII.GetBytes(jti));
+        byte[] prk = HMACSHA256.HashData(salt, shared);
+        byte[] assertionHash = SHA256.HashData(Encoding.ASCII.GetBytes(assertion));
+        byte[] tail = [.. clientPoint, .. vaultPoint, .. assertionHash];
+        byte[] Key(string label)
+        {
+            byte[] info = [.. Encoding.UTF8.GetBytes("pezhai-channel-v1\0" + label + "\0" + instance + "\0" + node + "\0" + appId + "\0"), .. tail];
+            return HKDF.Expand(HashAlgorithmName.SHA256, prk, 32, info);
+        }
+        try
+        {
+            return new ChannelKeys(Key("req"), Key("res"), Key("proof"));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(prk);
+        }
+    }
+
+    /// <summary>A protected body: {"enc": base64url(nonce12 | ciphertext | tag16)}, a fresh random nonce per record.</summary>
+    public const string EncField = "enc";
+
+    /// <summary>Request AAD: "pezhai-req-v1" 00 METHOD 00 rawTarget 00 Pezhai-Nonce.</summary>
+    public static byte[] RequestAad(string method, string target, string nonce)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        return Encoding.UTF8.GetBytes("pezhai-req-v1\0" + method.ToUpperInvariant() + "\0" + target + "\0" + nonce);
+    }
+
+    /// <summary>Answer AAD: "pezhai-res-v1" 00 requestId 00 Pezhai-Nonce 00 status 00 rawTarget.</summary>
+    public static byte[] ResponseAad(string requestId, string nonce, int status, string target) =>
+        Encoding.UTF8.GetBytes("pezhai-res-v1\0" + requestId + "\0" + nonce + "\0" + status.ToString(CultureInfo.InvariantCulture) + "\0" + target);
+
+    /// <summary>Seals one record: base64url(nonce12 | ciphertext | tag16).</summary>
+    public static string SealRecord(ReadOnlySpan<byte> key, ReadOnlySpan<byte> plain, ReadOnlySpan<byte> aad)
+    {
+        byte[] rec = new byte[12 + plain.Length + 16];
+        RandomNumberGenerator.Fill(rec.AsSpan(0, 12));
+        using (var g = new AesGcm(key, 16))
+        {
+            g.Encrypt(rec.AsSpan(0, 12), plain, rec.AsSpan(12, plain.Length), rec.AsSpan(12 + plain.Length), aad);
+        }
+        return B64Url(rec);
+    }
+
+    /// <summary>Opens one record; throws <see cref="CryptographicException"/> when it fails its check.</summary>
+    public static byte[] OpenRecord(ReadOnlySpan<byte> key, string record, ReadOnlySpan<byte> aad)
+    {
+        byte[] rec = FromB64Url(record);
+        if (rec.Length < 28)
+        {
+            throw new CryptographicException("A protected record too short.");
+        }
+        byte[] plain = new byte[rec.Length - 28];
+        using var g = new AesGcm(key, 16);
+        g.Decrypt(rec.AsSpan(0, 12), rec.AsSpan(12, plain.Length), rec.AsSpan(12 + plain.Length), plain, aad);
+        return plain;
+    }
+
+    /// <summary>
+    /// The proof header's value: "t=&lt;t&gt;; mac=&lt;base64url&gt;", mac = HMAC-SHA256(kProof, UTF-8 of
+    /// "pezhai-proof-v1\nMETHOD\nrawTarget\nPezhai-Nonce\nt\n" + base64url(SHA-256(body bytes as sent))).
+    /// </summary>
+    public static string Proof(ReadOnlySpan<byte> proofKey, string method, string target, string nonce, long unixSeconds, ReadOnlySpan<byte> body)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        string t = unixSeconds.ToString(CultureInfo.InvariantCulture);
+        string text = "pezhai-proof-v1\n" + method.ToUpperInvariant() + "\n" + target + "\n" + nonce + "\n" + t + "\n" + B64Url(SHA256.HashData(body));
+        return "t=" + t + "; mac=" + B64Url(HMACSHA256.HashData(proofKey, Encoding.UTF8.GetBytes(text)));
+    }
+
+    // ---- Request and answer fields of the key operations ------------------------------------------------------------
+
+    public const string BitsField = "bits", IncludePlaintextField = "includePlaintext", ContextField = "context",
+        WrappedKeyField = "wrappedKey", PlaintextKeyField = "plaintextKey", KeyInfoField = "key";
+
+    // ---- Onboarding file -------------------------------------------------------------------------------------------
+
+    /// <summary>Key=Value names (split after the first '=').</summary>
+    public const string EnvInstance = "Instance", EnvAddress = "Address", EnvAppId = "AppId", EnvKid = "Kid",
+        EnvPrivateKeyFile = "PrivateKeyFile", EnvCaCertificateFile = "CaCertificateFile", EnvAnswerKey = "AnswerKey", EnvKeyName = "KeyName";
+
+    // ---- base64url ------------------------------------------------------------------------------------------------
+
     public static string B64Url(ReadOnlySpan<byte> data) => Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
-    /// <summary>Decodes base64url, with or without padding.</summary>
     public static byte[] FromB64Url(string text)
     {
         ArgumentNullException.ThrowIfNull(text);

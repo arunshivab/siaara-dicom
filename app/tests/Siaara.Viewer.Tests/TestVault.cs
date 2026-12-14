@@ -24,14 +24,14 @@ namespace Siaara.Viewer.Tests;
 /// </summary>
 internal sealed class TestVault : IAsyncDisposable
 {
-    public const string Instance = "pzh-test", App = "siaara", Kid = "siaara-1", KeyName = "siaara/store-kek";
+    public const string Instance = "pzh-test", App = "siaara", Kid = "k1", KeyName = "siaara/store-kek";
 
     private readonly WebApplication _web;
     private readonly ECDsa _answerKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
     private readonly ECDsa _appPublic;
     private readonly List<byte[]> _versions = [RandomNumberGenerator.GetBytes(32)];
     private readonly ConcurrentDictionary<string, bool> _jtis = new();
-    private readonly ConcurrentDictionary<string, (byte[] ToVault, byte[] FromVault, byte[] Proof, long Seq, DateTimeOffset Until)> _tokens = new();
+    private readonly ConcurrentDictionary<string, (PezhVaultWire.ChannelKeys Keys, DateTimeOffset Until)> _tokens = new();
 
     public X509Certificate2 Ca { get; }
 
@@ -109,6 +109,7 @@ internal sealed class TestVault : IAsyncDisposable
         Kid = Kid,
         KeyName = KeyName,
         CaPem = Ca.ExportCertificatePem(),
+        AnswerKeyId = AnswerKeyId,
         AnswerKey = _answerKey.ExportSubjectPublicKeyInfo(),
     };
 
@@ -156,79 +157,79 @@ internal sealed class TestVault : IAsyncDisposable
         Interlocked.Increment(ref SignIns);
         if (Sealed)
         {
-            await PlainAsync(c, 503, Error("SEALED"), sign: false);
+            await EnvelopeAsync(c, 503, null, Error("SEALED", true), sign: false);
             return;
         }
         JsonObject body = JsonNode.Parse(await ReadAsync(c)) as JsonObject ?? [];
-        string[] parts = (body["assertion"]?.GetValue<string>() ?? "").Split('.');
+        string assertion = body["assertion"]?.GetValue<string>() ?? "";
+        string[] parts = assertion.Split('.');
         JsonObject? header = parts.Length == 3 ? JsonNode.Parse(PezhVaultWire.FromB64Url(parts[0])) as JsonObject : null;
         JsonObject? claims = parts.Length == 3 ? JsonNode.Parse(PezhVaultWire.FromB64Url(parts[1])) as JsonObject : null;
         bool ok = header is not null && claims is not null
             && header["alg"]?.GetValue<string>() == "ES256" && header["kid"]?.GetValue<string>() == Kid
             && _appPublic.VerifyData(Encoding.ASCII.GetBytes(parts[0] + "." + parts[1]), PezhVaultWire.FromB64Url(parts[2]), HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation)
             && claims["iss"]?.GetValue<string>() == App && claims["aud"]?.GetValue<string>() == Instance
-            && claims["exp"]!.GetValue<long>() - claims["iat"]!.GetValue<long>() <= 60
+            && claims["exp"]!.GetValue<long>() - claims["iat"]!.GetValue<long>() == 30
             && Math.Abs(claims["iat"]!.GetValue<long>() - DateTimeOffset.UtcNow.ToUnixTimeSeconds()) < 120
+            && PezhVaultWire.FromB64Url(claims["jti"]!.GetValue<string>()).Length == 18
             && _jtis.TryAdd(claims["jti"]!.GetValue<string>(), true);
         // "required": a sign-in without epk is refused.
-        if (!ok || claims!["epk"] is not JsonObject epk)
+        if (!ok || claims!["epk"]?.GetValue<string>() is not string epkText)
         {
-            await PlainAsync(c, 401, Error("UNAUTHORIZED"), sign: true);
+            await EnvelopeAsync(c, 401, null, Error("UNAUTHORIZED", false), sign: true);
             return;
         }
+        byte[] ec = PezhVaultWire.FromB64Url(epkText);
         using var mine = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
-        using var theirs = ECDiffieHellman.Create(new ECParameters
-        {
-            Curve = ECCurve.NamedCurves.nistP256,
-            Q = new ECPoint { X = PezhVaultWire.FromB64Url(epk["x"]!.GetValue<string>()), Y = PezhVaultWire.FromB64Url(epk["y"]!.GetValue<string>()) },
-        });
+        using var theirs = ECDiffieHellman.Create(PezhVaultWire.FromRawPoint(ec));
+        byte[] es = PezhVaultWire.RawPoint(mine.ExportParameters(false));
         byte[] shared = mine.DeriveRawSecretAgreement(theirs.PublicKey);
-        byte[] salt = PezhVaultWire.ChannelSalt(claims["jti"]!.GetValue<string>());
         string token = PezhVaultWire.B64Url(RandomNumberGenerator.GetBytes(24));
-        _tokens[token] = (HKDF.DeriveKey(HashAlgorithmName.SHA256, shared, 32, salt, PezhVaultWire.InfoClientToVault),
-            HKDF.DeriveKey(HashAlgorithmName.SHA256, shared, 32, salt, PezhVaultWire.InfoVaultToClient),
-            HKDF.DeriveKey(HashAlgorithmName.SHA256, shared, 32, salt, PezhVaultWire.InfoProof), 0, DateTimeOffset.UtcNow.AddSeconds(TokenSeconds));
-        ECParameters p = mine.ExportParameters(false);
-        await PlainAsync(c, 200, new JsonObject
+        _tokens[token] = (PezhVaultWire.DeriveChannelKeys(shared, claims["jti"]!.GetValue<string>(), Instance, Node, App, ec, es, assertion),
+            DateTimeOffset.UtcNow.AddSeconds(TokenSeconds));
+        await EnvelopeAsync(c, 200, new JsonObject
         {
             ["token"] = token,
             ["expiresInSeconds"] = TokenSeconds,
-            ["epk"] = new JsonObject { ["kty"] = "EC", ["crv"] = "P-256", ["x"] = PezhVaultWire.B64Url(p.Q.X), ["y"] = PezhVaultWire.B64Url(p.Q.Y) },
-        }, sign: true);
+            ["appId"] = App,
+            ["channel"] = new JsonObject { ["v"] = 1, ["spk"] = PezhVaultWire.B64Url(es), ["bind"] = PezhVaultWire.ChannelBind(ec, es) },
+        }, null, sign: true);
     }
 
     private async Task KeyOpAsync(HttpContext c, string a, string b, string op)
     {
         string name = a + "/" + b;
         string target = c.Request.Path + c.Request.QueryString;
+        string nonce = c.Request.Headers[PezhVaultWire.NonceHeader].ToString();
         if (Sealed)
         {
-            await PlainAsync(c, 503, Error("SEALED"), sign: false);
+            await EnvelopeAsync(c, 503, null, Error("SEALED", true), sign: false);
             return;
         }
         string auth = c.Request.Headers.Authorization.ToString();
         if (!auth.StartsWith("Bearer ", StringComparison.Ordinal) || !_tokens.TryGetValue(auth[7..], out var t) || t.Until < DateTimeOffset.UtcNow)
         {
-            await PlainAsync(c, 401, Error("UNAUTHORIZED"), sign: true);
+            await EnvelopeAsync(c, 401, null, Error("UNAUTHORIZED", false), sign: true);
             return;
         }
         byte[] raw = await ReadAsync(c);
-        long seq = (JsonNode.Parse(raw) as JsonObject)?["seq"]?.GetValue<long>() ?? -1;
-        string rid = c.Request.Headers[PezhVaultWire.RequestIdHeader].ToString(), nonce = c.Request.Headers[PezhVaultWire.NonceHeader].ToString();
-        byte[] proof = PezhVaultWire.Proof(t.Proof, "POST", target, rid, nonce, seq);
-        if (seq != t.Seq + 1 || !CryptographicOperations.FixedTimeEquals(proof, PezhVaultWire.FromB64Url(c.Request.Headers[PezhVaultWire.ProofHeader].ToString())))
+        string proof = c.Request.Headers[PezhVaultWire.ProofHeader].ToString();
+        string tPart = proof.Split(';')[0].Trim();
+        long ts = tPart.StartsWith("t=", StringComparison.Ordinal) && long.TryParse(tPart[2..], System.Globalization.CultureInfo.InvariantCulture, out long x) ? x : -1;
+        if (proof != PezhVaultWire.Proof(t.Keys.Proof, "POST", target, nonce, ts, raw) || Math.Abs(ts - DateTimeOffset.UtcNow.ToUnixTimeSeconds()) > 120)
         {
-            await PlainAsync(c, 400, Error("BAD_REQUEST"), sign: true);
+            await EnvelopeAsync(c, 400, null, Error("BAD_REQUEST", false), sign: true);
             return;
         }
-        _tokens[auth[7..]] = t with { Seq = seq };
-        JsonObject req = JsonNode.Parse(PezhVaultClient.Open(t.ToVault, false, "POST", target, seq, raw)) as JsonObject ?? [];
+        string enc = (JsonNode.Parse(raw) as JsonObject)?["enc"]?.GetValue<string>() ?? "";
+        JsonObject req = JsonNode.Parse(PezhVaultWire.OpenRecord(t.Keys.Request, enc, PezhVaultWire.RequestAad("POST", target, nonce))) as JsonObject ?? [];
         byte[] context = PezhVaultWire.FromB64Url(req["context"]?.GetValue<string>() ?? "");
-        JsonObject answer;
+        JsonObject? answer = null;
+        JsonObject? error = null;
         int status = 200;
         if (name != KeyName)
         {
-            (status, answer) = (403, Error("FORBIDDEN"));
+            (status, error) = (403, Error("FORBIDDEN", false));
         }
         else if (op == "data-key")
         {
@@ -246,7 +247,7 @@ internal sealed class TestVault : IAsyncDisposable
             byte[]? k = UnwrapText(req["wrappedKey"]?.GetValue<string>() ?? "", context);
             if (k is null)
             {
-                (status, answer) = (400, Error("BAD_REQUEST"));
+                (status, error) = (400, Error("BAD_REQUEST", false));
             }
             else if (op == "unwrap")
             {
@@ -261,13 +262,18 @@ internal sealed class TestVault : IAsyncDisposable
         }
         else
         {
-            (status, answer) = (404, Error("NOT_FOUND"));
+            (status, error) = (404, Error("NOT_FOUND", false));
         }
-        byte[] sealedAnswer = PezhVaultClient.SealRecord(t.FromVault, true, "POST", target, seq, Encoding.UTF8.GetBytes(answer.ToJsonString()));
-        await WriteAsync(c, status, sealedAnswer, PezhVaultWire.SealedContentType, sign: true);
+        string requestId = Guid.NewGuid().ToString("N");
+        JsonObject? sealedResult = answer is null ? null : new JsonObject
+        {
+            ["enc"] = PezhVaultWire.SealRecord(t.Keys.Response, Encoding.UTF8.GetBytes(answer.ToJsonString()), PezhVaultWire.ResponseAad(requestId, nonce, status, target)),
+        };
+        await EnvelopeAsync(c, status, sealedResult, error, sign: true, requestId);
     }
 
-    private static JsonObject Error(string code) => new() { ["error"] = new JsonObject { ["code"] = code, ["message"] = code.ToLowerInvariant() } };
+    private static JsonObject Error(string code, bool retryable) =>
+        new() { ["code"] = code, ["message"] = code.ToLowerInvariant(), ["retryable"] = retryable };
 
     private static async Task<byte[]> ReadAsync(HttpContext c)
     {
@@ -276,26 +282,28 @@ internal sealed class TestVault : IAsyncDisposable
         return ms.ToArray();
     }
 
-    private Task PlainAsync(HttpContext c, int status, JsonObject body, bool sign) =>
-        WriteAsync(c, status, Encoding.UTF8.GetBytes(body.ToJsonString()), "application/json", sign);
+    public const string Node = "node-1", AnswerKeyId = "answer-v1";
 
-    private async Task WriteAsync(HttpContext c, int status, byte[] body, string contentType, bool sign)
+    private async Task EnvelopeAsync(HttpContext c, int status, JsonObject? result, JsonObject? error, bool sign, string? requestId = null)
     {
+        requestId ??= Guid.NewGuid().ToString("N");
+        string time = (DateTimeOffset.UtcNow + ClockShift).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
+        string nonce = c.Request.Headers[PezhVaultWire.NonceHeader].ToString();
+        string instance = WrongInstance ? "other" : Instance;
+        byte[] body = Encoding.UTF8.GetBytes(new JsonObject
+        {
+            ["requestId"] = requestId, ["node"] = Node, ["nonce"] = nonce, ["serverTime"] = time, ["instance"] = instance, ["auditRef"] = "a1",
+            ["result"] = result, ["error"] = error,
+        }.ToJsonString());
         c.Response.StatusCode = status;
-        c.Response.ContentType = contentType;
-        string rid = c.Request.Headers[PezhVaultWire.RequestIdHeader].ToString();
+        c.Response.ContentType = "application/json";
         if (sign)
         {
-            string time = (DateTimeOffset.UtcNow + ClockShift).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
             string target = c.Request.Path + c.Request.QueryString;
-            byte[] text = PezhVaultWire.AnswerSignedText(WrongInstance ? "other" : Instance, "node-1", rid,
-                c.Request.Headers[PezhVaultWire.NonceHeader].ToString(), "POST", target, status, time, body);
+            byte[] text = PezhVaultWire.AnswerSignedText(instance, Node, requestId, nonce, "POST", target, status, time, body);
             using ECDsa? other = WrongAnswerKey ? ECDsa.Create(ECCurve.NamedCurves.nistP256) : null;
             byte[] sig = (other ?? _answerKey).SignData(text, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
-            c.Response.Headers[PezhVaultWire.SignatureHeader] = PezhVaultWire.B64Url(sig);
-            c.Response.Headers[PezhVaultWire.NodeHeader] = "node-1";
-            c.Response.Headers[PezhVaultWire.TimeHeader] = time;
-            c.Response.Headers[PezhVaultWire.RequestIdHeader] = rid;
+            c.Response.Headers[PezhVaultWire.SignatureHeader] = "kid=" + AnswerKeyId + "; sig=" + PezhVaultWire.B64Url(sig);
         }
         await c.Response.Body.WriteAsync(body);
     }

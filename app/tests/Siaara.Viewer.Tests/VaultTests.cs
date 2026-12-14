@@ -31,15 +31,80 @@ internal static class VaultTests
         string env = Path.Combine(dir, "siaara-test-vault.env");
         File.WriteAllLines(env,
         [
-            "# test vault", "PEZHAI_URL=" + v.Url, "PEZHAI_INSTANCE=" + TestVault.Instance, "PEZHAI_APP=" + TestVault.App,
-            "PEZHAI_KID=" + TestVault.Kid, "PEZHAI_KEY=" + TestVault.KeyName, "PEZHAI_CA_FILE=ca.pem", "PEZHAI_APP_KEY_FILE=app.key",
-            "PEZHAI_ANSWER_KEY=" + Convert.ToBase64String(v.Settings.AnswerKey.Span),
+            "# test vault", "Instance=" + TestVault.Instance, "Address=" + v.Url, "AppId=" + TestVault.App,
+            "Kid=" + TestVault.Kid, "KeyName=" + TestVault.KeyName, "CaCertificateFile=ca.pem", "PrivateKeyFile=app.key",
+            "AnswerKey=" + TestVault.AnswerKeyId + "=" + PezhVaultWire.B64Url(v.Settings.AnswerKey.Span),
         ]);
         return env;
     }
 
     public static void Register()
     {
+        // Expected values below were computed with a separate Python (hashlib / hmac only) implementation of the contract
+        // in claude/app/pezh-vault-wire-answers-2026-12-14.md, not with this code. The Vault chat's own vectors are to follow.
+        T.Case("vault: known answers for the signed text, the channel keys, the proof, the binding and both AADs", () =>
+        {
+            static string Sha(byte[] b) => Convert.ToHexStringLower(SHA256.HashData(b));
+            byte[] text = PezhVaultWire.AnswerSignedText("pzh-test", "node-1", "r1", "nonceX", "post", "/v1/keys/siaara/store-kek/unwrap", 200,
+                "2026-10-11T14:30:00Z", "{\"requestId\":\"r1\"}"u8);
+            T.Eq(Sha(text), "be5d70c420a9b08923f4c34327e6911b98ed7bfb141bd024753a1f2c5fa79747");
+            T.Check(text[^1] != (byte)'\n' && text.Count(b => b == (byte)'\n') == 9, "ten lines, no trailing newline");
+            byte[] shared = [.. Enumerable.Range(0, 32).Select(i => (byte)i)];
+            byte[] ec = [4, .. Enumerable.Range(1, 64).Select(i => (byte)i)];
+            byte[] es = [4, .. Enumerable.Range(65, 64).Select(i => (byte)i)];
+            PezhVaultWire.ChannelKeys k = PezhVaultWire.DeriveChannelKeys(shared, "jti-test", "pzh-test", "node-1", "siaara", ec, es, "a.b.c");
+            T.Eq(Convert.ToHexStringLower(k.Request), "d19669ae2e4396387ae95236487b677aed1910a3306e45ad58d5841fdd005f9a");
+            T.Eq(Convert.ToHexStringLower(k.Response), "dedb4b69dce061f688d11cc4d0576dc4239a4cbc0589cfe4aeaa91a3bd7e69cd");
+            T.Eq(Convert.ToHexStringLower(k.Proof), "56ba47b1e81092fc5b78193243b35e49b68c38e3629451631488f3b4f4a5eeef");
+            T.Eq(PezhVaultWire.Proof(Enumerable.Repeat((byte)7, 32).ToArray(), "POST", "/v1/keys/siaara/store-kek/unwrap", "nonceX", 1760000000,
+                "{\"enc\":\"x\"}"u8), "t=1760000000; mac=6HVZdlAkkA5WFCzIxFM6mc-QA47vLimDO1Js3_UmEzk");
+            T.Eq(PezhVaultWire.ChannelBind(ec, es), "ZxcHrT233Gak3PXS7RpYXEEgsC56P0VAiOsdvelL3F8");
+            T.Eq(Sha(PezhVaultWire.RequestAad("POST", "/v1/x", "n1")), "7f57e666bb9fc37188635bf3d5f28e6533463a555f248bb2b4cbe55dd3401a67");
+            T.Eq(Sha(PezhVaultWire.ResponseAad("r1", "n1", 200, "/v1/x")), "f3b69f798bdfff2a8e86ecfdddd628e125eacc30173cd0d93f4bd25f8249e463");
+            // Records: a fresh nonce each time; the AAD is bound.
+            byte[] key = RandomNumberGenerator.GetBytes(32);
+            string r1 = PezhVaultWire.SealRecord(key, "x"u8, "aad"u8), r2 = PezhVaultWire.SealRecord(key, "x"u8, "aad"u8);
+            T.Check(r1 != r2 && PezhVaultWire.FromB64Url(r1).Length == 12 + 1 + 16);
+            T.Check(PezhVaultWire.OpenRecord(key, r1, "aad"u8).AsSpan().SequenceEqual("x"u8));
+            try
+            {
+                PezhVaultWire.OpenRecord(key, r1, "other"u8);
+                T.Check(false, "a record opened under another AAD");
+            }
+            catch (CryptographicException)
+            {
+            }
+            // The signature header and the raw point.
+            T.Check(PezhVaultWire.ParseSignatureHeader("kid=answer-v1; sig=AQID") is { Kid: "answer-v1" } h && h.Signature.Length == 3);
+            T.Check(PezhVaultWire.ParseSignatureHeader("sig=AQID") is null);
+            using var e = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+            byte[] pt = PezhVaultWire.RawPoint(e.ExportParameters(false));
+            T.Check(pt.Length == 65 && pt[0] == 4 && PezhVaultWire.FromRawPoint(pt).Q.X!.AsSpan().SequenceEqual(e.ExportParameters(false).Q.X));
+        });
+
+        T.Case("vault: the onboarding file is read as the bundle writes it (Key=Value after the first '=', base64url answer key with its id)", () =>
+        {
+            string dir = T.NewTempDir("vault-env");
+            using var app = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            using var answer = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            File.WriteAllText(Path.Combine(dir, "app.pem"), app.ExportPkcs8PrivateKeyPem());
+            File.WriteAllText(Path.Combine(dir, "ca.pem"), "-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n");
+            string env = Path.Combine(dir, "siaara-test-vault.env");
+            File.WriteAllLines(env,
+            [
+                "Instance=pzh-hubtest", "Address=https://127.0.0.1:8443", "AppId=siaara", "Kid=k1", "PrivateKeyFile=app.pem",
+                "CaCertificateFile=ca.pem", "AnswerKey=answer-v1=" + PezhVaultWire.B64Url(answer.ExportSubjectPublicKeyInfo()), "KeyName=siaara/store-kek",
+            ]);
+            PezhVaultSettings s = PezhVaultSettings.FromEnvFile(env, out string pem);
+            T.Eq(s.Instance, "pzh-hubtest");
+            T.Eq(s.App, "siaara");
+            T.Eq(s.Kid, "k1");
+            T.Eq(s.AnswerKeyId, "answer-v1");
+            T.Eq(s.KeyName, "siaara/store-kek");
+            T.Check(s.AnswerKey.Span.SequenceEqual(answer.ExportSubjectPublicKeyInfo()));
+            T.Check(pem.Contains("PRIVATE KEY", StringComparison.Ordinal));
+        });
+
         T.Case("vault: vault-check passes against a working vault and fails when it is sealed; it writes nothing", async () =>
         {
             await using TestVault v = await TestVault.StartAsync();
@@ -270,7 +335,7 @@ internal static class VaultTests
             }
         });
 
-        T.Case("vault: the assertion is ES256 with iss, aud, a lifetime of 60 s at most and a one-time jti; an expired token signs in again", async () =>
+        T.Case("vault: the assertion is ES256 with iss, aud, a lifetime of 30 s, a one-time 18-byte jti and a raw-point epk; an expired token signs in again", async () =>
         {
             await using TestVault v = await TestVault.StartAsync();
             v.TokenSeconds = 3;

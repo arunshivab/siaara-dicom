@@ -46,6 +46,7 @@ public sealed class PezhVaultProvider : IKeyProvider, IDisposable
             ["kid"] = Settings.Kid,
             ["keyName"] = Settings.KeyName,
             ["caPem"] = Settings.CaPem,
+            ["answerKeyId"] = Settings.AnswerKeyId,
             ["answerKey"] = Convert.ToBase64String(Settings.AnswerKey.Span),
             ["wrappedKey"] = Wrapped,
             ["keyVersion"] = KeyVersion,
@@ -68,6 +69,7 @@ public sealed class PezhVaultProvider : IKeyProvider, IDisposable
                 Kid = S("kid"),
                 KeyName = S("keyName"),
                 CaPem = S("caPem"),
+                AnswerKeyId = S("answerKeyId"),
                 AnswerKey = Convert.FromBase64String(S("answerKey")),
             }, S("wrappedKey"), S("keyVersion"), S("fingerprint"), PezhVaultWire.FromB64Url(S("context")));
         }
