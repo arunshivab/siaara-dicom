@@ -1,4 +1,4 @@
-# SIAARA Viewer (M1: local 2D viewer, M2: networking)
+# SIAARA Viewer (M1: local 2D viewer, M2: networking, M3 Step 1: agent and encryption)
 
 Copyright (c) Sthraas Intelligence Pvt Ltd. Proprietary. Written for this project; no code is taken
 from any other viewer.
@@ -6,6 +6,182 @@ from any other viewer.
 A PACS viewer in C# on .NET 10 with Blazor on ASP.NET Core, on top of the SIAARA C++ DICOM toolkit
 through the C# bindings in `bindings/csharp`. The toolkit renders; frames stream to the browser as raw
 pixels; the browser shows them and sends input (decision D2).
+
+## M3 Step 1: the agent, install and encryption
+
+From M3 Step 1 the viewer runs as a background **agent** (`siaara-agent`) that holds the store, the
+receiver, the transfers and the local web page, and every user opens their window with the
+**launcher** (`siaara-viewer`). Where the sections further down describe the single-user app of M1
+and M2 (one process per user, `settings.json`, `audit.jsonl`, "the app does not encrypt"), this
+section is what holds now.
+
+### Install, update, uninstall
+
+Install from a published copy (the release package, or `dotnet publish app/src/Siaara.Viewer.Host
+-c Release -o OUT` and the same for `app/src/Siaara.Viewer.Launcher` into the same `OUT`), with a
+.NET 10 runtime installed for all users. Run the install from your own account with administrator
+rights; you become the first SIAARA admin.
+
+| | Windows (elevated prompt) | Linux | macOS |
+|---|---|---|---|
+| Install | `OUT\siaara-agent.exe install` | `sudo OUT/siaara-agent install` | `sudo OUT/siaara-agent install` |
+| Without questions | add `--yes` (standard install, main network card, firewall rule) | same | same |
+| Choices | `--type standard\|single`, `--address ADDRESS\|every`, `--firewall yes\|no` | same | same |
+| Program | `%ProgramFiles%\SIAARA` | `/opt/siaara` | `/usr/local/siaara` |
+| Data | `%ProgramData%\Siaara` (SYSTEM, Administrators, the service) | `/var/lib/siaara` (0700, user `siaara`) | `/Library/Application Support/Siaara` (0700, user `_siaara`) |
+| Service | `SiaaraAgent` as `NT SERVICE\SiaaraAgent`, delayed automatic start, restarts after 5 / 30 / 60 s, restricted service SID | `siaara-agent.service` (`Type=notify`, `WatchdogSec=30`, `Restart=on-failure`, `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, no capabilities, `UMask=0077`) | LaunchDaemon `in.sthraas.siaara.agent` (`RunAtLoad`, `KeepAlive`, `Umask 077`); launchd makes the socket `/var/run/siaara-agent.sock` |
+| Start / stop / restart | `siaara-agent start\|stop\|restart` (elevated) | `sudo siaara-agent start\|stop\|restart` or `systemctl` | `sudo siaara-agent start\|stop\|restart` |
+| Status | `siaara-agent status` | same | same |
+| Uninstall | `siaara-agent uninstall` (elevated) | `sudo siaara-agent uninstall` | `sudo siaara-agent uninstall` |
+
+- The install refuses a .NET runtime or a program folder that users other than administrators can
+  change (a runtime in a home folder, a folder writable by others), and a build folder: a service
+  must not run code other users can replace.
+- **Update:** run the install of the new version again. It stops the agent, replaces the program and
+  starts it; the receiver is down for a few seconds. A version that finds data written by a newer
+  version refuses to start (exit 4) and changes nothing.
+- **Uninstall** removes the service, the program, the service account, the firewall rule and the
+  role groups that have no members. It **keeps the data folder** (images, encrypted settings, key
+  ring, audit trail). Installing again later picks that data up as it is.
+- If you run the install as root directly (not with sudo from your account), root becomes the first
+  admin.
+
+### Who may use SIAARA: the groups
+
+A user's role is the highest of the SIAARA groups they are in (Admin > Radiologist > Technician >
+Viewer). A standard install has four groups, a single-workstation install two (Admins, and Users who
+act as Radiologist). Groups are only removed on uninstall when nobody is in them.
+
+| | Windows | Linux, macOS |
+|---|---|---|
+| Groups | `SIAARA Admins`, `SIAARA Radiologists`, `SIAARA Technicians`, `SIAARA Viewers` (or `SIAARA Users`) | `siaara-admins`, `siaara-radiologists`, `siaara-technicians`, `siaara-viewers` (or `siaara-users`), and `siaara-agent` for the socket |
+| Add a user | `net localgroup "SIAARA Viewers" USER /add` | Linux: `sudo usermod -aG siaara-viewers,siaara-agent USER`; macOS: `sudo dseditgroup -o edit -a USER -t user siaara-viewers` and the same for `siaara-agent` |
+
+On Linux and macOS every SIAARA user is also in `siaara-agent` (a unix socket has one group). A user
+outside it is told "You may not use the SIAARA agent" (exit 6). On Windows a new group membership
+counts after the user signs out and in again.
+
+Admin-only for now: machine settings and network nodes, deleting studies and patients, and the viewer's
+**Import** button. The Import picker and the import itself run as the agent's account, so they could
+read folders the user can't (and not the user's own ones); until the import reads files on the user's
+side, only a SIAARA admin sees the button. In per-user and foreground modes the one owner is the admin.
+
+Users open SIAARA with `siaara-viewer`: it asks the agent for a single-use launch token and opens a
+browser window on a one-shot, owner-only page that is deleted after 60 seconds.
+
+### Encryption, the key ring and the recovery key
+
+Everything the agent keeps besides the images is encrypted (settings, node secrets, annotations,
+the audit trail, app logs, per-user settings): each file has its own data key (AES-256-GCM), wrapped
+by the install's key-encryption key (KEK). The KEK is in `keys/keyring.json`, wrapped by the root
+key and by the recovery key. The images are encrypted from toolkit 0.1.1 on (they are not yet).
+
+- **Root key.** Windows: a machine key in the TPM, or in Windows' software key store when there is
+  no TPM, usable only by the service, SYSTEM and Administrators. Linux: sealed with `systemd-creds`
+  (TPM2 where present, else the host key) and handed to the service by systemd; without
+  systemd-creds, an owner-only key file `keys/kek-root.key`. **macOS: an owner-only key file
+  `keys/kek-root.key` owned by `_siaara`, not the keychain.** A system daemon can only use the
+  keychain properly once the program is signed with an Apple certificate, which is not bought yet;
+  until then the key file is protected by file permissions only (root can read it, as root can read
+  everything on the Mac). Turn on FileVault. The keychain code stays for the per-user mode and for
+  later.
+- **Recovery key.** Shown **once** at install, as 8 groups of 7 characters and a 5-character check
+  group; the install does not finish until you type the check group back. Print it or write it down
+  and keep it away from the computer. It is the only way back in when the root key is lost (TPM
+  reset, new motherboard, moving the data to another computer):
+  `siaara-agent recovery-key restore`. `siaara-agent recovery-key verify` checks a recovery key
+  without changing anything.
+- **Back up the key ring.** The recovery key opens a copy of `keys/keyring.json`; it does not
+  replace one. The agent keeps the ring twice (`keyring.json` and `keyring.mirror.json`): when one
+  copy is damaged or missing, the agent keeps it aside, writes it again from the other, reports it
+  (banner, app log, audit line `key.ring-copy-damaged`) and carries on. When **both** are gone the
+  data cannot be opened, even with the recovery key. Back up the `keys` folder (it holds only wrapped
+  keys) with the rest of the data folder.
+- **Key rotation.** `siaara-agent rotate-key` makes a new KEK, re-wraps every file's data key under
+  it (the contents are not rewritten), checks each file, and then destroys the old KEK. Do it after
+  someone who knew the root key or the recovery key leaves; then print the new recovery key.
+- **"Data locked".** When the root key cannot be reached (TPM unavailable, credential missing), the
+  agent does not stop: it serves "the SIAARA data is locked" to every window, keeps receiving logs
+  and audit lines write-only (they are wrapped to the install's public key and are joined to the
+  trail when the key is back), and starts fully as soon as the key is available again or the data is
+  restored with the recovery key. Write-only mode and encryption cannot be switched off.
+- A file that fails its check is reported as damaged (banner, log, audit line `file.damaged`) and
+  kept aside as `NAME.damaged-<time>`; it is never "repaired". Settings and nodes keep one previous
+  good copy to fall back to.
+
+### Earlier data (from M1 / M2): import
+
+The per-user folders of earlier versions (`%LOCALAPPDATA%\Siaara`, `~/Library/Application
+Support/Siaara`, `$XDG_DATA_HOME/siaara`) are not used by the agent. The launcher says when a user
+still has one that was not imported. To import it, a SIAARA admin signed in as that user runs:
+
+```
+siaara-agent import            # your own earlier folder
+siaara-agent import --from DIR # another folder you can read
+```
+
+It shows what is there and asks first. Nothing in the earlier folder is changed. Images are added to
+the agent's store byte for byte and checked by SHA-256; annotations are copied as they are and read
+back; your own settings are taken over, and nodes the agent does not have are added (one with the
+same name is never replaced). The earlier audit trail is checked with its own key, kept as an
+encrypted archive, and linked into the new trail (`migration.link`, with the earlier trail's last
+MAC). Images the earlier version only referenced where they were (outside its folder) are not
+included: import those with the viewer's Import. Delete the earlier folder yourself when you are
+satisfied. Running the import again adds nothing twice.
+
+### Firewall and network
+
+- The install offers a firewall rule for the receiver's port (default yes): Windows firewall (this
+  program only, domain and private networks), macOS application firewall (this program), firewalld
+  or ufw on Linux (the port). The rule stays while SIAARA is installed and is removed on uninstall;
+  on Windows and macOS it is tied to the program, so it opens nothing while the receiver is off. On
+  Linux it is for the port chosen at install: if the port is changed later, remove the old rule
+  yourself.
+- The receiver listens on the address chosen at install (the main network card unless you chose
+  otherwise; `siaara-agent set-address ADDRESS|every` changes it). If that address is gone at start,
+  it uses the main network card's and records `receiver.address_fallback`; it never falls back to
+  every interface.
+- The local web page listens on 127.0.0.1 only, at a new random port each start (an option fixes it).
+- **Outbound connections:** the agent makes none on its own, with one exception: when its key is
+  under a Pezh-Vault (below), it connects to that vault at start (to unwrap its root key once) and
+  when you rotate. Otherwise it connects only to the PACS and DICOMweb nodes you set up, when you
+  search, retrieve or send.
+
+### Pezh-Vault (LAN server mode)
+
+The key-encryption key can be kept under the hospital's Pezh-Vault instead of the computer's own key
+store. The vault makes one data key for the install (the root key) and keeps the only copy that is
+not wrapped; the agent keeps the wrapped text in `keys/vault-root.json`, unwraps it once at start
+and holds it in memory. The app's own signing key for the vault is kept wrapped by the OS key store
+in `keys/vault-app-key.enc`. Every answer from the vault is checked (its signature, instance, nonce
+and time) and the connection uses the vault's own CA only, with no proxy, through the vault's
+protected channel. When the vault cannot be reached at start, the data is locked (as above) until it
+can; receiving and logging go on.
+
+```
+siaara-agent vault-check --vault-env FILE        # talks to the vault, writes nothing
+siaara-agent install ... --key-store pezh-vault --vault-env FILE
+siaara-agent key-store pezh-vault --vault-env FILE   # move an install under the vault (agent stopped)
+siaara-agent key-store os                             # move it back
+```
+
+`FILE` is the vault's onboarding file (address, CA, app key, answer key). The recovery key works the
+same under a vault. The vault provider has been tested against a stand-in written from the same
+contract; a run against the real Pezhai test instance is still to come.
+
+### Exit codes of `siaara-agent`
+
+0 done; 1 failed; 2 toolkit library missing or of another version; 3 not set up / not installed;
+4 data written by a newer version (nothing changed); 5 the agent is not running; 6 not allowed (not
+an admin, or not in a SIAARA group); 7 the data is locked; 64 wrong arguments; 70 `run --mode
+service` started outside the service manager. `siaara-viewer` uses 0, 1, 5, 6, 7 and 64 the same way.
+
+### Logs
+
+Start, stop, crashes, the receiver's address fall-back and "key locked" also go to the OS log
+(Windows Event Log source `SiaaraAgent`, journald, macOS unified log), never with patient data. The
+app's own log and the audit trail are encrypted: read them with `siaara-agent logs` and
+`siaara-agent logs --audit`.
 
 ## Layout
 
@@ -172,7 +348,7 @@ one-shot launch page described below, never an address with a secret.
   `security.alert` (`data-folder-not-private`). The image store's files are written by the toolkit
   with the default mode and are protected by the 0700 folder above them (a store moved elsewhere
   with `--store` is not).
-- **At rest (review decision 3, option A).** The app does not encrypt what it stores. Protection of
+- **At rest (review decision 3, option A; superseded by M3 Step 1, see above).** The app does not encrypt what it stores. Protection of
   images, annotations, logs and the audit trail on a lost or stolen disk is full-disk encryption:
   BitLocker (Windows), FileVault (macOS), LUKS (Linux). Turn it on. App-level encryption is an
   open owner decision and is not implemented.

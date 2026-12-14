@@ -44,7 +44,7 @@ internal static class NetworkTests
         return condition();
     }
 
-    private static List<AuditEntry> Audit(TestEnv env, string name) => [.. AuditLog.ReadEntries(env.Paths.AuditFile).Where(e => e.Event == name)];
+    private static List<AuditEntry> Audit(TestEnv env, string name) => [.. AuditLog.ReadEntries(env.Paths.AuditFile, TestKeys.Files).Where(e => e.Event == name)];
 
     // A receiver on 127.0.0.1 at a free port, allowing the given senders.
     internal static void StartReceiver(TestEnv env, string ae, IEnumerable<string> allowed, bool acceptAny = false, bool queryRetrieve = false)
@@ -98,7 +98,7 @@ internal static class NetworkTests
 
     public static void Register()
     {
-        T.Case("network: node settings round-trip, validation, and no secret in settings.json", () =>
+        T.Case("network: node settings round-trip, validation, and no secret in the settings file", () =>
         {
             using var env = new TestEnv("nodes");
             NodeRegistry reg = env.Network.Nodes;
@@ -111,7 +111,7 @@ internal static class NetworkTests
             web.Tls.Pkcs12File = p12;
             string wid = reg.Save(web, Token, TlsPass);
             // A fresh read of the file gives the same nodes.
-            UserPrefs again = SettingsStore.Load(env.Paths.SettingsFile);
+            UserPrefs again = SettingsStore.Load(env.Paths.SettingsFile, TestKeys.Files);
             DimseNodeSetting d = again.Network.DimseNodes.Single();
             T.Eq(d.Id, id);
             T.Eq(d.Name, "Main PACS");
@@ -124,12 +124,12 @@ internal static class NetworkTests
             T.Eq(w.Auth, WebAuthKind.Bearer);
             T.Check(!again.Network.Scp.Enabled);
             T.Eq(again.Network.Scp.Port, 11112);
-            // Secrets: in the secret store, nowhere in settings.json, the audit log or the app log.
-            string settingsText = TestFiles.ReadSharedText(env.Paths.SettingsFile);
+            // Secrets: in the secret store, nowhere in the settings, the audit log or the app log.
+            string settingsText = TestKeys.SettingsText(env.Paths.SettingsFile);
             T.Check(!settingsText.Contains(Token, StringComparison.Ordinal) && !settingsText.Contains(TlsPass, StringComparison.Ordinal));
             T.Check(settingsText.Contains("\"retrieve\": \"Move\"", StringComparison.Ordinal));
             T.Check(reg.HasSecret(NodeRegistry.PasswordSecret(wid)) && reg.HasSecret(NodeRegistry.TlsSecret(wid)));
-            string auditText = TestFiles.ReadSharedText(env.Paths.AuditFile);
+            string auditText = TestKeys.AuditText(env.Paths.AuditFile);
             T.Check(!auditText.Contains(Token, StringComparison.Ordinal) && !auditText.Contains(TlsPass, StringComparison.Ordinal));
             T.Check(AppLog.RecentLines.All(l => !l.Contains(Token, StringComparison.Ordinal) && !l.Contains(TlsPass, StringComparison.Ordinal)));
             foreach (string f in Directory.EnumerateFiles(env.Paths.SecretsFolder))
@@ -182,7 +182,7 @@ internal static class NetworkTests
             T.Check(reg.Delete(wid));
             T.Check(!reg.HasSecret(NodeRegistry.PasswordSecret(wid)) && !reg.HasSecret(NodeRegistry.TlsSecret(wid)));
             T.Check(reg.FindWeb(wid) is null && !reg.Delete(wid));
-            T.Check(AuditLog.Verify(env.Paths.AuditFile, AuditKeys.KeyFile).IsIntact);
+            T.Check(TestKeys.Verify(env.Paths.AuditFile).IsIntact);
         });
 
         T.Case("network: secret store round-trip on this OS", () =>
@@ -293,6 +293,8 @@ internal static class NetworkTests
             T.Check(await UntilAsync(() => scp.Stats.Stored == 10 && scp.Stats.Rejected >= 2 && scp.Stats.Echoes >= 1, 5000).ConfigureAwait(false));
             T.Check(await UntilAsync(() => row.IsFinished, 12000).ConfigureAwait(false));
             T.Eq(row.State, NetworkJobState.Completed);
+            // The row is shown finished just before its audit line is written.
+            T.Check(await UntilAsync(() => Audit(env, "scp.receive").Count == 1, 5000).ConfigureAwait(false));
             AuditEntry rec = Audit(env, "scp.receive").Single();
             T.Eq(rec.Data["stored"], "10");
             T.Eq(rec.Data["ae"], "MODALITY");
@@ -311,7 +313,7 @@ internal static class NetworkTests
             }
             T.Check(sender.Network.Nodes.Test(stranger, CancellationToken.None).Ok);
             scp.Stop();
-            List<AuditEntry> all = [.. AuditLog.ReadEntries(env.Paths.AuditFile)];
+            List<AuditEntry> all = [.. AuditLog.ReadEntries(env.Paths.AuditFile, TestKeys.Files)];
             int any = all.FindIndex(e => e.Event == "scp.accept-any" && e.Outcome == AuditOutcome.Intent && e.Data["acceptAny"] == "on");
             int started = all.FindLastIndex(e => e.Event == "scp.start" && e.Outcome == AuditOutcome.Success && e.Data["acceptAny"] == "yes");
             T.Check(any >= 0 && started > any);
@@ -476,14 +478,14 @@ internal static class NetworkTests
             T.Check(retrieves.Select(e => e.Data["method"]).SequenceEqual((string[])["c-get", "c-get", "c-move", "c-move"]));
             T.Eq(retrieves[2].Outcome, AuditOutcome.Failure);
             T.Eq(retrieves[3].Outcome, AuditOutcome.Success);
-            string auditText = TestFiles.ReadSharedText(env.Paths.AuditFile) + TestFiles.ReadSharedText(archive.Paths.AuditFile);
+            string auditText = TestKeys.AuditText(env.Paths.AuditFile) + TestKeys.AuditText(archive.Paths.AuditFile);
             string logText = string.Join("\n", AppLog.RecentLines);
             foreach (string phi in (string[])["MOTE^C", "RMT1", "ARMT2", "NOBODY", "REMOTE", "RMT100", "RMT200"])
             {
                 T.Check(!auditText.Contains(phi, StringComparison.Ordinal), "audit: " + phi);
                 T.Check(!logText.Contains(phi, StringComparison.Ordinal), "log: " + phi);
             }
-            T.Check(AuditLog.Verify(env.Paths.AuditFile, AuditKeys.KeyFile).IsIntact);
+            T.Check(TestKeys.Verify(env.Paths.AuditFile).IsIntact);
         });
         T.Case("network: send over one association; truncated and damaged files fail; allow-incomplete is audited; cancel mid-way; commitment", async () =>
         {
@@ -668,7 +670,7 @@ internal static class NetworkTests
             T.Eq((await archive.Store.GetStudyAsync(mine.StudyUid).ConfigureAwait(false))?.Images ?? 0, 4);
             T.Eq(Audit(env, "send").Single().Data["method"], "stow-rs");
             // The token is in the secret store only.
-            string everything = TestFiles.ReadSharedText(env.Paths.SettingsFile) + TestFiles.ReadSharedText(env.Paths.AuditFile) + string.Join("\n", AppLog.RecentLines);
+            string everything = TestKeys.SettingsText(env.Paths.SettingsFile) + TestKeys.AuditText(env.Paths.AuditFile) + string.Join("\n", AppLog.RecentLines);
             T.Check(!everything.Contains(Token, StringComparison.Ordinal));
         });
 
@@ -891,17 +893,17 @@ internal static class NetworkTests
             {
                 probe.Start();
             }
-            List<string> events = [.. AuditLog.ReadEvents(TestHost.AuditFile(data))];
+            List<string> events = [.. AuditLog.ReadEvents(TestHost.AuditFile(data), TestKeys.Files)];
             foreach (string e in (string[])["scp.settings", "scp.start", "scp.receive", "node.change", "search", "retrieve", "scp.stop", "app.stop"])
             {
                 T.Check(events.Contains(e), "audit: " + e);
             }
             T.Check(events.LastIndexOf("scp.stop") < events.LastIndexOf("app.stop"));
-            T.Check(AuditLog.Verify(TestHost.AuditFile(data), AuditKeys.KeyFile).IsIntact);
+            T.Check(TestKeys.Verify(TestHost.AuditFile(data)).IsIntact);
 
             // No patient value and no search text in the app log (memory and files) or the audit trail.
             string logs = string.Join("\n", AppLog.RecentLines) + string.Concat(Directory.EnumerateFiles(Path.Combine(data, "logs")).Select(ReadShared))
-                + TestFiles.ReadSharedText(TestHost.AuditFile(data));
+                + TestKeys.AuditText(TestHost.AuditFile(data));
             foreach (string phi in (string[])["REMOTE", "RMT100", "RMT200", "ARMT", "SAMPLE^"])
             {
                 T.Check(!logs.Contains(phi, StringComparison.Ordinal), "found in a log: " + phi);

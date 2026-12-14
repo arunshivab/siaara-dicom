@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- siaara-viewer: the per-user launcher (M3 Step 1, B13). Asks the agent for a launch token over its local socket
+       and opens the user's browser on a one-shot launch page in the user's own folder. No web server in here. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>siaara-viewer</AssemblyName>
+    <RootNamespace>Siaara.Viewer.Launcher</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Siaara.Viewer.Core/Siaara.Viewer.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Siaara.Viewer.Tests" />
+  </ItemGroup>
+</Project>

@@ -31,6 +31,10 @@ public static class ViewerWebApp
         services.AddSingleton(runtime);
         services.AddSingleton(security);
         services.AddSingleton(runtime.Sessions);
+        // Each window (circuit) knows its user and runs its events as that user (M3 Step 1, B15, B17).
+        services.AddHttpContextAccessor();
+        services.AddScoped<CircuitUser>();
+        services.AddScoped<Microsoft.AspNetCore.Components.Server.Circuits.CircuitHandler, UserCircuitHandler>();
         services.AddRazorComponents().AddInteractiveServerComponents(o =>
         {
             o.DetailedErrors = false;

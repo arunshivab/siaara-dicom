@@ -28,7 +28,39 @@ public sealed class OverlayTemplateSetting
     public IList<string> BottomRight { get; init; } = [];
 }
 
-/// <summary>User settings (settings.json). No secrets are ever stored here.</summary>
+/// <summary>The background agent's settings (M3 Step 1, D5, D6, D2a); options with defaults.</summary>
+public sealed class AgentSetting
+{
+    /// <summary>How long running transfers may go on when the agent stops (D5, default 30 s).</summary>
+    public int DrainSeconds { get; set; } = 30;
+
+    /// <summary>The local web page's port: 0 = a new random free port at each start (D6), or a fixed port.</summary>
+    public int WebPort { get; set; }
+
+    /// <summary>Install type (D2a): which role groups exist.</summary>
+    public Agent.InstallType InstallType { get; set; } = Agent.InstallType.Standard;
+
+    /// <summary>Earlier per-user data folders imported into this agent (B27: each is offered until imported).</summary>
+    public IList<ImportRecord> Imports { get; init; } = [];
+}
+
+/// <summary>One import of an earlier per-user data folder (B27, B28).</summary>
+public sealed class ImportRecord
+{
+    /// <summary>The OS account (its SID or uid) that imported it.</summary>
+    public string UserId { get; set; } = "";
+
+    /// <summary>The folder as a reference ("f:" and a hash of its path; paths can hold names).</summary>
+    public string FolderRef { get; set; } = "";
+
+    /// <summary>When (UTC).</summary>
+    public DateTime At { get; set; }
+
+    /// <summary>Every item was copied and checked.</summary>
+    public bool Complete { get; set; }
+}
+
+/// <summary>User settings (the settings file). No secrets are ever stored here.</summary>
 public sealed class UserPrefs
 {
     /// <summary>Settings file version.</summary>
@@ -68,6 +100,9 @@ public sealed class UserPrefs
     public IDictionary<string, OverlayTemplateSetting> OverlayTemplates { get; init; } = new Dictionary<string, OverlayTemplateSetting>();
     /// <summary>Network nodes and our receiver (no passwords or tokens: those are in the secret store).</summary>
     public Network.NetworkSetting Network { get; init; } = new();
+
+    /// <summary>The background agent's own settings (M3 Step 1).</summary>
+    public AgentSetting Agent { get; init; } = new();
 }
 
 /// <summary>Source-generated JSON metadata (trimming-safe, no reflection).</summary>

@@ -15,8 +15,8 @@
 # a remote search with the Local column, series on expand, Retrieve and Send with their activity rows, and a
 # validation message.
 # Usage: browser_check.py CHROME_BINARY LAUNCH STUDY_UID OUT_DIR
-# LAUNCH is the path the host printed with --print-launch-file (preferred: the real launch page), a
-# launch URL, or @INSTANCE_FILE.
+# LAUNCH is the path `siaara-viewer --no-browser --print-launch-file --no-wait` printed (preferred: the real
+# launch page, M3 Step 1), a launch URL, or @FILE holding one.
 import base64, json, os, socket, struct, subprocess, sys, time, urllib.parse, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -36,14 +36,20 @@ def ws_recv_full(s):
             return data
 
 class Cdp:
-    def __init__(self, port):
-        for _ in range(50):
+    def __init__(self, port, wait=60):
+        # Chrome's first start on a fresh profile can take well over 10 s on a CI runner: wait for a page target.
+        deadline = time.time() + wait
+        page = None
+        while page is None:
             try:
                 pages = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json"))
-                break
-            except OSError:
-                time.sleep(0.2)
-        page = next(p for p in pages if p["type"] == "page")
+                page = next((p for p in pages if p.get("type") == "page"), None)
+            except (OSError, ValueError):
+                pass
+            if page is None:
+                if time.time() > deadline:
+                    raise RuntimeError(f"Chrome's DevTools on port {port} gave no page within {wait} s")
+                time.sleep(0.25)
         u = urllib.parse.urlsplit(page["webSocketDebuggerUrl"])
         self.s, st = ws_connect(u.hostname, u.port, u.path, {})
         self.s.settimeout(30)

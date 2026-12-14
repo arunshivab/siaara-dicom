@@ -61,8 +61,9 @@ public sealed class SessionRegistry : IDisposable
 
     /// <summary>Creates a session and starts loading it.</summary>
     /// <param name="studyInstanceUid">Study.</param>
+    /// <param name="services">The services of the session's user (B17), or null for the shared ones.</param>
     /// <returns>The session.</returns>
-    public ViewerSession Create(string studyInstanceUid)
+    public ViewerSession Create(string studyInstanceUid, ViewerServices? services = null)
     {
         string id = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
         ViewerSession s;
@@ -77,7 +78,7 @@ public sealed class SessionRegistry : IDisposable
                 }
                 Close(idle.MinBy(kv => kv.Value.LastActivityUtc).Key);
             }
-            s = new ViewerSession(id, studyInstanceUid, _services);
+            s = new ViewerSession(id, studyInstanceUid, services ?? _services);
             _sessions[id] = s;
         }
         s.Observe(s.LoadAsync(), "loading the study");
@@ -115,6 +116,23 @@ public sealed class SessionRegistry : IDisposable
         {
             s.Dispose();
         }
+    }
+
+    /// <summary>Closes every session of one user (their sign-out, B18).</summary>
+    /// <param name="userId">The user's uid or SID.</param>
+    /// <returns>Sessions closed.</returns>
+    public int CloseUser(string userId)
+    {
+        int n = 0;
+        foreach (KeyValuePair<string, ViewerSession> kv in _sessions)
+        {
+            if (kv.Value.User is { } u && string.Equals(u.UserId, userId, StringComparison.Ordinal))
+            {
+                Close(kv.Key);
+                n++;
+            }
+        }
+        return n;
     }
 
     /// <summary>Closes every session (sign out).</summary>

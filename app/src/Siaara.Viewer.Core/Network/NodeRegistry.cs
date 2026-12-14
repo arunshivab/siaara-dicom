@@ -40,7 +40,7 @@ public sealed class NodeValidationException : Exception
 public sealed record NodeTestResult(bool Ok, string Message);
 
 /// <summary>
-/// The network nodes and our receiver's settings. They live in settings.json (written atomically by
+/// The network nodes and our receiver's settings. They live in the settings file (written atomically by
 /// <see cref="SettingsStore"/>); passwords and tokens live only in the <see cref="ISecretStore"/> under
 /// "&lt;node id&gt;.password" (Basic password or Bearer token) and "&lt;node id&gt;.tls" (PKCS#12 password; "scp.tls" for
 /// our receiver). Every change is validated first and audited as node.change / scp.settings without secrets.
@@ -72,6 +72,16 @@ public sealed class NodeRegistry
 
     /// <summary>A copy of the network settings: changing it changes nothing until it is saved through this class.</summary>
     public NetworkSetting Current => _settings.NetworkCopy();
+
+    // Nodes and the receiver are machine settings (B17): in the agent only an admin changes them (Q17: "accept any AE
+    // title" is for admins only). Code that runs for no user (the agent itself, per-user mode's tests) is not limited.
+    private static void RequireAdmin()
+    {
+        if (Agent.CurrentUser.Value is { Role: not Agent.ViewerRole.Admin })
+        {
+            throw new UnauthorizedAccessException("Only a SIAARA admin may change network nodes or the receiver.");
+        }
+    }
 
     /// <summary>How secrets are protected on this computer.</summary>
     public string SecretProtection => _secrets.Protection;
@@ -332,6 +342,7 @@ public sealed class NodeRegistry
     /// <exception cref="NodeValidationException">The settings are not valid; nothing was saved.</exception>
     public string Save(DimseNodeSetting node, string? tlsPassword = null)
     {
+        RequireAdmin();
         ArgumentNullException.ThrowIfNull(node);
         NetworkSetting cur = Current;
         IReadOnlyList<string> problems = Validate(node, cur.DimseNodes.Where(x => x.Id != node.Id).Select(x => x.Name).Concat(cur.WebNodes.Select(x => x.Name)));
@@ -385,6 +396,7 @@ public sealed class NodeRegistry
     /// <exception cref="NodeValidationException">The settings are not valid; nothing was saved.</exception>
     public string Save(WebNodeSetting node, string? secret = null, string? tlsPassword = null)
     {
+        RequireAdmin();
         ArgumentNullException.ThrowIfNull(node);
         NetworkSetting cur = Current;
         var problems = Validate(node, cur.WebNodes.Where(x => x.Id != node.Id).Select(x => x.Name).Concat(cur.DimseNodes.Select(x => x.Name))).ToList();
@@ -441,6 +453,7 @@ public sealed class NodeRegistry
     /// <returns>True when a node was removed.</returns>
     public bool Delete(string id)
     {
+        RequireAdmin();
         DimseNodeSetting? d = FindDimse(id);
         WebNodeSetting? w = FindWeb(id);
         if (d is null && w is null)
@@ -480,6 +493,7 @@ public sealed class NodeRegistry
     /// <exception cref="NodeValidationException">The settings are not valid; nothing was saved.</exception>
     public void SaveScp(ScpSetting scp, string? tlsPassword = null)
     {
+        RequireAdmin();
         ArgumentNullException.ThrowIfNull(scp);
         IReadOnlyList<string> problems = Validate(scp);
         if (problems.Count > 0)

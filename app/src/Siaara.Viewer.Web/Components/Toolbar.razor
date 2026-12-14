@@ -77,7 +77,7 @@
         get
         {
             string mod = Session.GetViewport(Session.ActiveViewport).Series?.Modality ?? "CT";
-            return WindowPresets.For(Rt.Settings.Current, mod);
+            return WindowPresets.For(Rt.CurrentPrefs, mod);
         }
     }
 

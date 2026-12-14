@@ -66,22 +66,50 @@ internal static class CoreTests
             T.Eq(DisplayFormat.Age(null, "19800615", "20260301"), "45Y");
         });
 
-        T.Case("settings: JSON round-trip with atomic write; corrupt file kept aside", () =>
+        T.Case("settings: encrypted round-trip with atomic write; one previous good copy (D9); a damaged file is kept aside and reported, never replaced", () =>
         {
             string dir = T.NewTempDir("settings");
-            string path = Path.Combine(dir, "settings.json");
-            var s = new SettingsStore(path);
+            string path = Path.Combine(dir, "settings.enc");
+            var s = new SettingsStore(path, TestKeys.Files);
             T.Check(s.Current.Presets.ContainsKey("CT"));
             T.Eq(s.Current.Presets["CT"].Count, 8);
             s.Update(p => { p.Theme = "light"; p.DisplayCalibration = 1.05; });
-            var again = new SettingsStore(path);
+            var again = new SettingsStore(path, TestKeys.Files);
             T.Eq(again.Current.Theme, "light");
             T.Near(again.Current.DisplayCalibration, 1.05, 1e-9);
             T.Check(Directory.GetFiles(dir, "*.tmp").Length == 0);
-            File.WriteAllText(path, "{ not json");
-            var bad = new SettingsStore(path);
+            byte[] raw = File.ReadAllBytes(path);
+            T.Check(Core.Crypto.EnvelopeHeader.IsEnvelope(raw));
+            T.Check(!Encoding.UTF8.GetString(raw).Contains("light", StringComparison.Ordinal)); // nothing readable on disk
+            T.Eq(Encoding.UTF8.GetString(TestKeys.OpenWhole(path, SettingsStore.Kind, "settings")).Contains("\"light\"", StringComparison.Ordinal), true);
+
+            // D9: the file before the last change is kept as the previous good copy.
+            again.Update(p => p.Theme = "dark");
+            T.Check(File.Exists(Core.Crypto.ProtectedFiles.PreviousPath(path, 1)));
+            int damagedBefore = TestKeys.Files.DamagedFiles.Count;
+            byte[] current = File.ReadAllBytes(path);
+            current[^5] ^= 0x20;
+            File.WriteAllBytes(path, current);
+            var rolled = new SettingsStore(path, TestKeys.Files);
+            T.Eq(rolled.Current.Theme, "light"); // the previous good copy
+            Core.Crypto.DamagedFile d = TestKeys.Files.DamagedFiles[damagedBefore];
+            T.Eq(d.Kind, SettingsStore.Kind);
+            T.Eq(d.RolledBackTo, Core.Crypto.ProtectedFiles.PreviousPath(path, 1));
+            T.Check(File.ReadAllBytes(d.KeptAs).AsSpan().SequenceEqual(current)); // kept as it was, not repaired
+            T.Check(!File.Exists(path));
+
+            // A file swapped in from another name (another user's settings) does not open as this one.
+            var mine = new SettingsStore(Path.Combine(dir, "a.enc"), TestKeys.Files, "user:os:alice");
+            mine.Update(p => p.Theme = "light");
+            File.Copy(Path.Combine(dir, "a.enc"), Path.Combine(dir, "b.enc"));
+            var other = new SettingsStore(Path.Combine(dir, "b.enc"), TestKeys.Files, "user:os:bob");
+            T.Eq(other.Current.Theme, "dark");
+
+            // Content that opens but is not settings JSON (a newer or broken writer): kept aside, defaults used.
+            TestKeys.Files.Write(path, SettingsStore.Kind, "settings", "{ not json"u8);
+            var bad = new SettingsStore(path, TestKeys.Files, previousCopies: 0);
             T.Eq(bad.Current.Theme, "dark");
-            T.Check(Directory.GetFiles(dir, "settings.json.corrupt-*").Length == 1);
+            T.Check(Directory.GetFiles(dir, "settings.enc.corrupt-*").Length == 1);
             string json = Encoding.UTF8.GetString(SettingsStore.Serialize(again.Current));
             T.Check(!json.Contains("secret", StringComparison.OrdinalIgnoreCase) && !json.Contains("password", StringComparison.OrdinalIgnoreCase));
         });
@@ -89,33 +117,34 @@ internal static class CoreTests
         T.Case("audit: append-only signed chain verifies; an edited line breaks it", () =>
         {
             string dir = T.NewTempDir("audit");
-            string path = Path.Combine(dir, "audit.jsonl");
-            using (var a = new AuditLog(path, AuditKeys.KeyFile))
+            string path = Path.Combine(dir, "audit.rec");
+            using (var a = TestKeys.NewAudit(path))
             {
                 a.Append("app.start", AuditOutcome.Success);
                 a.Append("study.open", AuditOutcome.Success, new Dictionary<string, string> { ["patientKey"] = "K1", ["study"] = "1.2.3" });
             }
-            using (var a = new AuditLog(path, AuditKeys.KeyFile))
+            using (var a = TestKeys.NewAudit(path))
             {
                 a.Append("study.delete", AuditOutcome.Failure, new Dictionary<string, string> { ["patientKey"] = "K1" }, "file system error");
             }
+            T.Check(!Encoding.UTF8.GetString(File.ReadAllBytes(path)).Contains("study.open", StringComparison.Ordinal)); // encrypted on disk
             // Every entry carries an outcome; failures a reason.
-            foreach (string line in File.ReadAllLines(path))
+            foreach (string line in TestKeys.AuditLines(path))
             {
                 using var doc = System.Text.Json.JsonDocument.Parse(line);
                 T.Check(doc.RootElement.TryGetProperty("outcome", out System.Text.Json.JsonElement o) && o.GetString() is "success" or "failure");
             }
-            T.Check(File.ReadAllLines(path)[2].Contains("\"reason\":\"file system error\"", StringComparison.Ordinal));
-            AuditVerification v = AuditLog.Verify(path, AuditKeys.KeyFile);
+            T.Check(TestKeys.AuditLines(path)[2].Contains("\"reason\":\"file system error\"", StringComparison.Ordinal));
+            AuditVerification v = TestKeys.Verify(path);
             T.Check(v.IsIntact);
             T.Eq(v.Lines, 3);
-            T.Check(AuditLog.ReadEvents(path).SequenceEqual(["app.start", "study.open", "study.delete"]));
-            string[] lines = File.ReadAllLines(path);
+            T.Check(AuditLog.ReadEvents(path, TestKeys.Files).SequenceEqual(["app.start", "study.open", "study.delete"]));
+            string[] lines = TestKeys.AuditLines(path);
             lines[1] = lines[1].Replace("K1", "K2", StringComparison.Ordinal);
-            TestFiles.WriteLf(path, lines);
-            AuditVerification broken = AuditLog.Verify(path, AuditKeys.KeyFile);
+            TestKeys.RewriteAudit(path, lines);
+            AuditVerification broken = TestKeys.Verify(path);
             T.Check(!broken.IsIntact);
-            // The edited line itself fails its signature (the unkeyed chain only noticed at the line after it).
+            // The edited line itself fails its signature.
             T.Eq(broken.FirstBadLine, 2);
         });
 

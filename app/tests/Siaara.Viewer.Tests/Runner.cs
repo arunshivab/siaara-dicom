@@ -175,6 +175,12 @@ internal static class Program
         try
         {
             CoreTests.Register();
+            CryptoTests.Register();
+            AgentTests.Register();
+            InstallTests.Register();
+            MigrationTests.Register();
+            VaultTests.Register();
+            VaultVectorTests.Register();
             StoreImportTests.Register();
             ImagingTests.Register();
             MeasureTests.Register();

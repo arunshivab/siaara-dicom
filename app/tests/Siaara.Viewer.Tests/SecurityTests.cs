@@ -22,6 +22,7 @@ using Siaara.Viewer.Core.Samples;
 using Siaara.Viewer.Core.Store;
 using Siaara.Viewer.Core.Viewing;
 using Siaara.Viewer.Host;
+using Siaara.Viewer.Launcher;
 using Siaara.Viewer.Web.Security;
 using Siaara.Viewer.Web.Streaming;
 
@@ -29,7 +30,7 @@ namespace Siaara.Viewer.Tests;
 
 internal static partial class SecurityTests
 {
-    private static readonly string[] ExpectedFiles = ["audit.jsonl", "audit.anchor", "audit.key", "settings.json", "0.json", "calibration.json", "instance.url", "instance.lock"];
+    private static readonly string[] ExpectedFiles = ["audit.rec", "audit.anchor", "audit.key.enc", "settings.enc", "settings.enc.prev1", "0.enc", "calibration.enc"];
     private static readonly string[] EvilUids = ["..", ".", "", "../..", "..\\..", "a/../../b"];
 
     // Commands whose members all have the wrong JSON kind, and things that are not commands at all.
@@ -137,12 +138,6 @@ internal static partial class SecurityTests
                 T.Check(!File.Exists(leftFile));
                 T.Eq(Directory.GetFiles(folder).Length, 0);
 
-                // The instance file for a second start: only an address on this computer with a well-formed secret is accepted.
-                T.Check(InstanceLock.Parse(ticket.Url.AbsoluteUri) is InstanceEntry e && e.Secret == ticket.Secret && e.Endpoint == ticket.Endpoint);
-                T.Check(InstanceLock.Parse("http://evil.example:80/launch?k=" + ticket.Secret) is null);
-                T.Check(InstanceLock.Parse("http://127.0.0.1:1/launch?k=short") is null);
-                T.Check(InstanceLock.Parse("https://127.0.0.1:1/launch?k=" + ticket.Secret) is null);
-                T.Check(InstanceLock.Parse("http://127.0.0.1:1/other?k=" + ticket.Secret) is null);
             }
         });
 
@@ -275,7 +270,7 @@ internal static partial class SecurityTests
             }
             T.Check(TestHost.Alerts(data, "peer-other-user").Count >= 1);
             T.Check(TestHost.Alerts(data, "peer-unknown").Count >= 1);
-            T.Check(AuditLog.Verify(TestHost.AuditFile(data), AuditKeys.KeyFile).IsIntact);
+            T.Check(TestKeys.Verify(TestHost.AuditFile(data)).IsIntact);
         });
 
         T.Case("audit: launches (first, repeated, wrong, expired) and refused Host / cookie / Origin requests are recorded; alerts are rate-limited", async () =>
@@ -323,7 +318,7 @@ internal static partial class SecurityTests
                     (await anon.GetAsync(new Uri("/viewer/" + new string('f', 32) + "?x=" + ticket.Secret, UriKind.Relative)).ConfigureAwait(false)).Dispose();
                 }
             }
-            IReadOnlyList<AuditEntry> entries = AuditLog.ReadEntries(TestHost.AuditFile(data));
+            IReadOnlyList<AuditEntry> entries = AuditLog.ReadEntries(TestHost.AuditFile(data), TestKeys.Files);
             T.Eq(entries.Count(e => e.Event == "session.launch" && e.Outcome == AuditOutcome.Success), 1);
             T.Eq(TestHost.Alerts(data, "launch-reused").Count, 1);
             T.Eq(TestHost.Alerts(data, "launch-invalid").Count, 1);
@@ -334,7 +329,7 @@ internal static partial class SecurityTests
             T.Check(origins.Any(e => e.Data["path"] == "/ws/view") && origins.Any(e => e.Data["path"] == "/_blazor"));
             T.Eq(TestHost.Alerts(data, "cookie-refused").Count, 10);
             // Alerts hold the path only: no query (it could be a secret), no session reference.
-            string text = await File.ReadAllTextAsync(TestHost.AuditFile(data)).ConfigureAwait(false);
+            string text = TestKeys.AuditText(TestHost.AuditFile(data));
             T.Check(!text.Contains(new string('f', 32), StringComparison.Ordinal) && !text.Contains("?x=", StringComparison.Ordinal));
             T.Check(entries.Where(e => e.Event == AuditLog.SecurityAlert).All(e => e.Outcome == AuditOutcome.Failure));
 
@@ -446,7 +441,7 @@ internal static partial class SecurityTests
             }
         });
 
-        T.Case("files: audit, anchor, key, log, settings, annotation, instance and launch files are owner-only; a data folder others can reach gives a warning", async () =>
+        T.Case("files: audit, anchor, key, log, settings, annotation and launch files are owner-only; a data folder others can reach gives a warning", async () =>
         {
             T.Eq(OwnerOnly.DescribeMode(Mode700), null);
             T.Check(OwnerOnly.DescribeMode(Mode700 | UnixFileMode.GroupRead)!.Contains("group", StringComparison.Ordinal));
@@ -458,11 +453,9 @@ internal static partial class SecurityTests
             {
                 T.Check(v.Runtime.DataFolderWarning is null);
                 v.Runtime.UpdateSettings(p => p.Theme = "light");
+                v.Runtime.UpdateSettings(p => p.Theme = "dark"); // the second save keeps the first as settings.enc.prev1 (D9)
                 v.Runtime.Annotations.Save(new AnnotationDocument { SopInstanceUid = "1.2.3", Frame = 0 });
                 v.Runtime.Annotations.SaveCalibration("1.2.3", 0.5);
-                using InstanceLock? instance = InstanceLock.TryAcquire(Path.Combine(data, "instance.lock"), Path.Combine(data, "instance.url"));
-                T.Require(instance is not null);
-                instance!.KeepFresh(v.Security);
                 using var pages = new LaunchPages(Path.Combine(data, "launch"));
                 LaunchTicket t = v.Security.IssueLaunch();
                 pages.Write(t.Endpoint, t.Secret);
@@ -472,7 +465,7 @@ internal static partial class SecurityTests
                 {
                     T.Check(names.Contains(expected), expected);
                 }
-                T.Check(names.Any(n => n.EndsWith(".log", StringComparison.Ordinal)) && names.Any(n => n.StartsWith("launch-", StringComparison.Ordinal)));
+                T.Check(names.Any(n => n.StartsWith("siaara-", StringComparison.Ordinal) && n.EndsWith(".rec", StringComparison.Ordinal)) && names.Any(n => n.StartsWith("launch-", StringComparison.Ordinal)));
                 foreach (string f in files)
                 {
                     T.Check(OwnerOnly.WiderAccess(f) is null, f);
@@ -518,10 +511,10 @@ internal static partial class SecurityTests
             T.Check(Core.Logging.AppLog.RecentLines.Any(l => l.Contains("data folder can be reached by other users", StringComparison.Ordinal)));
         });
 
-        T.Case("annotations: the folder is the SHA-256 of the SOP Instance UID, so '..' cannot leave the store; files of the earlier layout are still read", () =>
+        T.Case("annotations: encrypted; the folder is the SHA-256 of the SOP Instance UID, so '..' cannot leave the store; earlier plain files are left to the migration", () =>
         {
             string root = Path.Combine(T.NewTempDir("annpath"), "annotations");
-            var store = new AnnotationStore(root, "tester");
+            var store = new AnnotationStore(root, "tester", TestKeys.Files);
             string userFolder = Path.Combine(root, "tester");
             foreach (string evil in EvilUids)
             {
@@ -531,8 +524,8 @@ internal static partial class SecurityTests
                 store.SaveCalibration(evil, 1.5);
                 string key = AnnotationStore.FolderKey(evil);
                 T.Eq(key.Length, 64);
-                T.Check(File.Exists(Path.Combine(userFolder, key, "3.json")), evil);
-                T.Check(File.Exists(Path.Combine(userFolder, key, "calibration.json")), evil);
+                T.Check(File.Exists(Path.Combine(userFolder, key, "3.enc")), evil);
+                T.Check(File.Exists(Path.Combine(userFolder, key, "calibration.enc")), evil);
                 T.Eq(store.Load(evil, 3).Annotations.Count, 1);
                 T.Eq(store.Load(evil, 3).CalibrationMmPerPixel, 1.5);
             }
@@ -543,25 +536,23 @@ internal static partial class SecurityTests
             T.Check(Directory.GetDirectories(userFolder).All(d => Path.GetFileName(d).Length == 64 && Path.GetFileName(d).All(char.IsAsciiHexDigit)));
             T.Check(AnnotationStore.FolderKey("1.2.3") != AnnotationStore.FolderKey("1.2.4"));
             // A dot-only user name cannot climb either.
-            T.Eq(new AnnotationStore(root, "..").User, "user");
-            // The earlier layout (folder = the UID) is read; the next save writes the new place.
-            var elsewhere = new AnnotationStore(Path.Combine(T.NewTempDir("annold"), "annotations"), "tester");
+            T.Eq(new AnnotationStore(root, "..", TestKeys.Files).User, "user");
+            // The earlier plain layout (folder = the UID, .json) is not read here: the migration re-writes it encrypted (B28).
+            var elsewhere = new AnnotationStore(Path.Combine(T.NewTempDir("annold"), "annotations"), "tester", TestKeys.Files);
             var written = new AnnotationDocument { SopInstanceUid = "1.2.840.1", Frame = 0 };
             written.Annotations.Add(new Annotation { Id = "old", Kind = AnnotationKind.Length });
             elsewhere.Save(written);
-            elsewhere.SaveCalibration("1.2.840.1", 0.25);
             string legacyFolder = Path.Combine(userFolder, "1.2.840.1");
             Directory.CreateDirectory(legacyFolder);
-            File.Copy(elsewhere.PathOf("1.2.840.1", 0), Path.Combine(legacyFolder, "0.json"));
-            File.Copy(elsewhere.CalibrationPath("1.2.840.1"), Path.Combine(legacyFolder, "calibration.json"));
+            File.WriteAllText(Path.Combine(legacyFolder, "0.json"), "{\"sopInstanceUid\":\"1.2.840.1\",\"frame\":0,\"annotations\":[{\"id\":\"plain\"}]}");
             T.Eq(store.LegacyFolder("1.2.840.1"), legacyFolder);
-            AnnotationDocument old = store.Load("1.2.840.1", 0);
-            T.Eq(old.Annotations.Count, 1);
-            T.Eq(old.CalibrationMmPerPixel, 0.25);
-            store.Save(old);
-            T.Check(File.Exists(Path.Combine(userFolder, AnnotationStore.FolderKey("1.2.840.1"), "0.json")));
+            T.Eq(store.Load("1.2.840.1", 0).Annotations.Count, 0);
+            // A file copied from another user's or another frame's place does not open in this one.
+            Directory.CreateDirectory(Path.GetDirectoryName(store.PathOf("1.2.840.1", 0))!);
+            File.Copy(elsewhere.PathOf("1.2.840.1", 0), store.PathOf("1.2.840.1", 1));
+            T.Eq(store.Load("1.2.840.1", 1).Annotations.Count, 0);
             // A file sitting where the earlier code would have looked for the UID ".." (one folder up) is never read.
-            File.Copy(elsewhere.PathOf("1.2.840.1", 0), Path.Combine(root, "7.json"));
+            File.Copy(elsewhere.PathOf("1.2.840.1", 0), Path.Combine(root, "7.enc"));
             T.Eq(store.Load("..", 7).Annotations.Count, 0);
             T.Check(store.LegacyFolder("..") is null && store.LegacyFolder("") is null && store.LegacyFolder("1.2") is not null);
         });
@@ -652,7 +643,7 @@ internal static partial class SecurityTests
                     T.Eq(tooMany.StatusCode, HttpStatusCode.TooManyRequests);
                 }
             }
-            T.Check(AuditLog.ReadEntries(TestHost.AuditFile(data)).Any(e => e.Event == "study.open" && e.Outcome == AuditOutcome.Failure
+            T.Check(AuditLog.ReadEntries(TestHost.AuditFile(data), TestKeys.Files).Any(e => e.Event == "study.open" && e.Outcome == AuditOutcome.Failure
                                                                              && e.Reason.Contains("too many", StringComparison.Ordinal)));
         });
 
@@ -811,18 +802,22 @@ internal static partial class SecurityTests
                 using HttpClient anon = TestHost.Client(v, cookie: false);
                 using HttpResponseMessage launch = await TestHost.PostLaunchAsync(anon, v.Security.IssueLaunch().Secret).ConfigureAwait(false);
                 T.Eq(launch.StatusCode, HttpStatusCode.OK);
-                string setCookie = string.Join(";", launch.Headers.GetValues("Set-Cookie"));
-                T.Check(setCookie.Contains(v.Security.CookieValue, StringComparison.Ordinal) && !setCookie.Contains(oldCookie, StringComparison.Ordinal));
-                using HttpClient again = TestHost.Client(v, cookie: true);
-                T.Eq((await again.GetAsync(new Uri("/api/health", UriKind.Relative)).ConfigureAwait(false)).StatusCode, HttpStatusCode.OK);
+                string newCookie = TestHost.CookieFrom(launch, v)!;
+                T.Check(newCookie != oldCookie);
+                using HttpClient again = TestHost.Client(v, cookie: false);
+                using (var get = new HttpRequestMessage(HttpMethod.Get, "/api/health"))
+                {
+                    get.Headers.Add("Cookie", v.Security.CookieName + "=" + newCookie);
+                    T.Eq((await again.SendAsync(get).ConfigureAwait(false)).StatusCode, HttpStatusCode.OK);
+                }
             }
-            T.Eq(AuditLog.ReadEntries(TestHost.AuditFile(data)).Count(e => e.Event == "session.signout"), 1);
+            T.Eq(AuditLog.ReadEntries(TestHost.AuditFile(data), TestKeys.Files).Count(e => e.Event == "session.signout"), 1);
         });
 
         T.Case("audit: folders are written as a keyed reference and a depth, never as a path", () =>
         {
             string dir = T.NewTempDir("pathref");
-            using var a = new AuditLog(Path.Combine(dir, "audit.jsonl"), AuditKeys.KeyFile);
+            using var a = TestKeys.NewAudit(Path.Combine(dir, "audit.rec"));
             string folder = Path.Combine(dir, "DOE^JOHN 1961-04-12", "CT chest");
             string r = a.PathReference(folder);
             T.Check(PathRef().IsMatch(r), r);
@@ -834,7 +829,7 @@ internal static partial class SecurityTests
                 StringComparison.Ordinal));
             T.Eq(a.PathReference(null), "");
             // Another installation (another key) gives another reference for the same folder.
-            using var b = new AuditLog(Path.Combine(T.NewTempDir("pathref2"), "audit.jsonl"), AuditKeys.KeyFile);
+            using var b = TestKeys.NewAudit(Path.Combine(T.NewTempDir("pathref2"), "audit.rec"));
             T.Check(b.PathReference(folder) != r);
         });
     }

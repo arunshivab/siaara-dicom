@@ -140,6 +140,15 @@ public sealed class ScpService : IDisposable
         }
     }
 
+    /// <summary>The address the running receiver listens on ("" = every interface), or null when it is stopped.</summary>
+    public string? BoundAddress { get; private set; }
+
+    /// <summary>Tests: this machine's addresses for the fall-back check (null = the real ones).</summary>
+    internal Func<IReadOnlyList<ListenCandidate>>? AddressCandidates { get; set; }
+
+    /// <summary>Raised when the saved address was gone and the main LAN card's was used (the agent writes it to the OS log too).</summary>
+    public event EventHandler<ReceiverAddressEventArgs>? AddressFellBack;
+
     /// <summary>Starts the receiver from the saved settings (whatever "Enabled" says). The intent is written to the audit
     /// log first; when that cannot be written the receiver does not start.</summary>
     /// <exception cref="NetworkException">It could not start; the message says why in plain words.</exception>
@@ -185,11 +194,24 @@ public sealed class ScpService : IDisposable
         {
             throw new NetworkException("The receiver was not started: list at least one sender (AE title) that may connect, or tick \"accept every AE title\".");
         }
+        // Q2 / B4: the saved address, or the main LAN card's when this machine no longer has it; never every interface.
+        (string bind, string? fallback) = ListenAddresses.Resolve(s.BindAddress, AddressCandidates?.Invoke());
+        if (fallback is not null)
+        {
+            AppLog.Warn("network", "receiver address fall-back: " + fallback);
+            _audit?.Append("receiver.address_fallback", AuditOutcome.Success, new Dictionary<string, string>
+            {
+                ["saved"] = s.BindAddress,
+                ["used"] = bind,
+            }, fallback);
+            AddressFellBack?.Invoke(this, new ReceiverAddressEventArgs(s.BindAddress, bind, fallback));
+        }
+        BoundAddress = bind;
         var fields = new Dictionary<string, string>
         {
             ["ae"] = s.AeTitle,
             ["port"] = s.Port.ToString(CultureInfo.InvariantCulture),
-            ["bind"] = s.BindAddress.Length == 0 ? "all" : s.BindAddress,
+            ["bind"] = bind.Length == 0 ? "all" : bind,
             ["allowed"] = allowed.Length.ToString(CultureInfo.InvariantCulture),
             ["acceptAny"] = s.AcceptAnyCallingAe ? "yes" : "no",
             ["tls"] = s.Tls.Enabled ? "yes" : "no",
@@ -211,7 +233,7 @@ public sealed class ScpService : IDisposable
             {
                 AeTitle = s.AeTitle,
                 Port = s.Port,
-                BindAddress = s.BindAddress,
+                BindAddress = bind,
                 // With "accept every AE title" the list is not checked at all.
                 AllowedCallingAes = s.AcceptAnyCallingAe ? [] : allowed,
                 AcceptAnyCallingAe = s.AcceptAnyCallingAe,
@@ -273,6 +295,7 @@ public sealed class ScpService : IDisposable
             _scp = null;
             last = _stats;
         }
+        BoundAddress = null;
         if (scp is null)
         {
             return false;
@@ -430,4 +453,20 @@ public sealed class ScpService : IDisposable
         _timer.Dispose();
         Stop();
     }
+}
+
+/// <summary>Event data of <see cref="ScpService.AddressFellBack"/>.</summary>
+/// <param name="saved">The saved address.</param>
+/// <param name="used">The address used.</param>
+/// <param name="reason">Why, in plain words.</param>
+public sealed class ReceiverAddressEventArgs(string saved, string used, string reason) : EventArgs
+{
+    /// <summary>The saved address.</summary>
+    public string Saved { get; } = saved;
+
+    /// <summary>The address used.</summary>
+    public string Used { get; } = used;
+
+    /// <summary>Why.</summary>
+    public string Reason { get; } = reason;
 }

@@ -1,0 +1,93 @@
+{
+ "note": "Throwaway test vectors. Every key here is fake and derived from the label 'pezhai-kat-v1 <name>'. ECDSA signatures are randomised: they are fixed values to VERIFY, not to reproduce. Everything else is deterministic.",
+ "inputs": {
+  "instance": "pzh-kat",
+  "node": "primary",
+  "appId": "siaara",
+  "kid": "k1",
+  "appSigningPrivateKeyD_hex": "0850de6d11d621d0af93401c0a91e06aff04077d70bde7d8ddc0149b8a9a6e9e",
+  "appSigningPublicSpki_b64url": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEejQh0gAZfXfiURqHAHxoUBW67phbW61xs0Zti8MpENwssynwiMGbQVqjXzghHVat95p9ocKrI5LnhjwQuUZZZQ",
+  "answerKeyId": "answer-v1",
+  "answerSigningPrivateKeyD_hex": "f596fa47b8f38a150f1ce01548a32741d08117400efd67211e2e8e854c960402",
+  "answerPublicSpki_b64url": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERolK9d5eS3k9ZgaFn4DsjrlskRTNTyGjKm4B86ufSjTmIBAF50h7hsP8oDwOlteU8x2z7qHHL-kmsKXUTEy7Dg",
+  "AnswerKey_envLine": "answer-v1=MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERolK9d5eS3k9ZgaFn4DsjrlskRTNTyGjKm4B86ufSjTmIBAF50h7hsP8oDwOlteU8x2z7qHHL-kmsKXUTEy7Dg",
+  "clientEphemeralPrivateD_hex": "b68383600639cb9066284e8c3f6f8a317bf6c96ebb92689c97a4accd3d785d69",
+  "vaultEphemeralPrivateD_hex": "f164fd12c42dcb43adcc6442ba6feed2c1346235086d5f5bc139c6d67b859888"
+ },
+ "vector1_signed_answer_signin": {
+  "request": {
+   "method": "POST",
+   "target": "/v1/auth/sign-in",
+   "Pezhai-Nonce": "EBESExQVFhcYGRobHB0eHw"
+  },
+  "responseBodyUtf8": "{\"api\":\"pezhai/1\",\"instance\":\"pzh-kat\",\"node\":\"primary\",\"requestId\":\"r-00000000000000a1\",\"nonce\":\"EBESExQVFhcYGRobHB0eHw\",\"auditRef\":\"a-000000101\",\"serverTime\":\"2026-12-14T10:00:00Z\",\"result\":{\"token\":\"tkn-kat-0123456789\",\"appId\":\"siaara\",\"issuedAt\":\"2026-12-14T10:00:00Z\",\"expiresAt\":\"2026-12-14T10:15:00Z\",\"expiresInSeconds\":900,\"policyVersion\":1,\"channel\":{\"v\":1,\"spk\":\"BNBfk5ZbFaRQl9_by3A-dGLBPyVhvaY6vu-lfoJ1K_rk6yZjqA53m9aZbS4eJ8QCRJK_fkka_c0RrHhR1DdjZrY\",\"bind\":\"Ri6wEbxq9MxWJhL4X_ZiplwaqouNr12qplFNJHth8Gc\"}},\"notices\":[],\"error\":null,\"signed\":true}",
+  "responseStatus": 200,
+  "bodySha256_b64url": "rRCeFnbbKKlKcs2tzkpYx90kptW3zjhiebtajcdkTuQ",
+  "signedTextUtf8": "pezhai-answer-v1\npzh-kat\nprimary\nr-00000000000000a1\nEBESExQVFhcYGRobHB0eHw\nPOST\n/v1/auth/sign-in\n200\n2026-12-14T10:00:00Z\nrRCeFnbbKKlKcs2tzkpYx90kptW3zjhiebtajcdkTuQ",
+  "signedTextHex": "70657a6861692d616e737765722d76310a707a682d6b61740a7072696d6172790a722d303030303030303030303030303061310a45424553457851564668635947526f624842306548770a504f53540a2f76312f617574682f7369676e2d696e0a3230300a323032362d31322d31345431303a30303a30305a0a72524365466e62624b4b6c4b637332747a6b70597839306b707457337a6a6869656274616a63646b547551",
+  "Pezhai-Signature": "kid=answer-v1; sig=GTsfJ-ib_IlgTtH8ZHyoK50mcw1Vb4Ih9sF5mrjTf6Bus50cT3qkAEHTdxFkpGzRxPdcolHU13fHFnMAtKAU2g",
+  "sig_hex": "193b1f27e89bfc89604ed1fc647ca82b9d26730d556f8221f6c1799ab8d37fa06eb39d1c4f7aa40041d3771164a46cd1c4f75ca251d4d777c7167300b4a014da"
+ },
+ "vector2_channel_setup": {
+  "clientPoint_EC_hex": "04785e273dbe9b04c9b155e37e4a90e1bd7b943b7074e9fafae89ea953f902d5a99a070c74a3923889a45008f0eb20cdd5cc06cd4765025cf2821c9848c4536770",
+  "clientPoint_EC_b64url(epk)": "BHheJz2-mwTJsVXjfkqQ4b17lDtwdOn6-uieqVP5AtWpmgcMdKOSOImkUAjw6yDN1cwGzUdlAlzyghyYSMRTZ3A",
+  "vaultPoint_ES_hex": "04d05f93965b15a45097dfdbcb703e7462c13f2561bda63abeefa57e82752bfae4eb2663a80e779bd6996d2e1e27c4024492bf7e491afdcd11ac7851d4376366b6",
+  "vaultPoint_ES_b64url(spk)": "BNBfk5ZbFaRQl9_by3A-dGLBPyVhvaY6vu-lfoJ1K_rk6yZjqA53m9aZbS4eJ8QCRJK_fkka_c0RrHhR1DdjZrY",
+  "jti": "AAECAwQFBgcICQoLDA0ODxAR",
+  "assertionPayloadJson": "{\"iss\":\"siaara\",\"aud\":\"pzh-kat\",\"iat\":1797242400,\"exp\":1797242430,\"jti\":\"AAECAwQFBgcICQoLDA0ODxAR\",\"epk\":\"BHheJz2-mwTJsVXjfkqQ4b17lDtwdOn6-uieqVP5AtWpmgcMdKOSOImkUAjw6yDN1cwGzUdlAlzyghyYSMRTZ3A\"}",
+  "assertionHeaderJson": "{\"alg\":\"ES256\",\"kid\":\"k1\",\"typ\":\"JWT\"}",
+  "assertion": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIiwidHlwIjoiSldUIn0.eyJpc3MiOiJzaWFhcmEiLCJhdWQiOiJwemgta2F0IiwiaWF0IjoxNzk3MjQyNDAwLCJleHAiOjE3OTcyNDI0MzAsImp0aSI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUiIsImVwayI6IkJIaGVKejItbXdUSnNWWGpma3FRNGIxN2xEdHdkT242LXVpZXFWUDVBdFdwbWdjTWRLT1NPSW1rVUFqdzZ5RE4xY3dHelVkbEFsenlnaHlZU01SVFozQSJ9.UHopcsUo57FabMG-_ZyHjA5XKiVd7zIIBJ_59zHw3BAMepZA-ugV7RqQIg6x37hn0H_w8ESqYHhRKQ4BS3jQsA",
+  "assertionSha256_hex": "702883c012812e6bf22da32ebcce806b6100181e374185da03ab8c173be01def",
+  "bind_b64url": "Ri6wEbxq9MxWJhL4X_ZiplwaqouNr12qplFNJHth8Gc",
+  "sharedSecretZ_hex": "029b8b6d4fd21ab4a2ee596935dd82ca1ed02d5274f5cbb9b64eec532311e770",
+  "salt_hex": "7f0637944797d4c98e17652fb47e68a5a36d07b03310a38042359ce017a322a0",
+  "prk_hex": "aa4d2fd110606bbc32756f3eb84d1a477a8b6b0c291c4d48130b829c78645564",
+  "info_req_hex": "70657a6861692d6368616e6e656c2d76310072657100707a682d6b6174007072696d617279007369616172610004785e273dbe9b04c9b155e37e4a90e1bd7b943b7074e9fafae89ea953f902d5a99a070c74a3923889a45008f0eb20cdd5cc06cd4765025cf2821c9848c453677004d05f93965b15a45097dfdbcb703e7462c13f2561bda63abeefa57e82752bfae4eb2663a80e779bd6996d2e1e27c4024492bf7e491afdcd11ac7851d4376366b6702883c012812e6bf22da32ebcce806b6100181e374185da03ab8c173be01def",
+  "info_res_hex": "70657a6861692d6368616e6e656c2d76310072657300707a682d6b6174007072696d617279007369616172610004785e273dbe9b04c9b155e37e4a90e1bd7b943b7074e9fafae89ea953f902d5a99a070c74a3923889a45008f0eb20cdd5cc06cd4765025cf2821c9848c453677004d05f93965b15a45097dfdbcb703e7462c13f2561bda63abeefa57e82752bfae4eb2663a80e779bd6996d2e1e27c4024492bf7e491afdcd11ac7851d4376366b6702883c012812e6bf22da32ebcce806b6100181e374185da03ab8c173be01def",
+  "info_proof_hex": "70657a6861692d6368616e6e656c2d76310070726f6f6600707a682d6b6174007072696d617279007369616172610004785e273dbe9b04c9b155e37e4a90e1bd7b943b7074e9fafae89ea953f902d5a99a070c74a3923889a45008f0eb20cdd5cc06cd4765025cf2821c9848c453677004d05f93965b15a45097dfdbcb703e7462c13f2561bda63abeefa57e82752bfae4eb2663a80e779bd6996d2e1e27c4024492bf7e491afdcd11ac7851d4376366b6702883c012812e6bf22da32ebcce806b6100181e374185da03ab8c173be01def",
+  "kReq_hex": "040d5f2ce4903ac5268003fc76c0bc59baad6a41fc47faac155fa5adf13548ac",
+  "kRes_hex": "1a40e188c17042bd65f868b36bff935aa05beef5ec34f6158f971ff4de764300",
+  "kProof_hex": "838efb644f3d347bf784cad722d08eb9c10ecb219c72efffb548356c32dc9536"
+ },
+ "vector3a_request_record": {
+  "method": "POST",
+  "rawTarget": "/v1/keys/siaara/store-kek/unwrap",
+  "Pezhai-Nonce": "ICEiIyQlJicoKSorLC0uLw",
+  "plaintextUtf8": "{\"wrappedKey\":\"PZC1.pzh-kat.siaara/store-kek.1.PD0-P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3\",\"context\":\"c2lhYXJhLWthdC1jb250ZXh0\"}",
+  "nonce12_hex": "6465666768696a6b6c6d6e6f",
+  "aad_hex": "70657a6861692d7265712d763100504f5354002f76312f6b6579732f7369616172612f73746f72652d6b656b2f756e7772617000494345694979516c4a69636f4b536f724c4330754c77",
+  "record_b64url": "ZGVmZ2hpamtsbW5v7DTMKe3fRO4H2OmSeAa3JeZzyXyedsdnyn0JtaPnGi7d3zF5t16rQfkCvbsHlRAhPflpWYYZ-ka_uIx_5sUYgAcgw5L0MqHkuxs023rbuNK2Ax_y9FcBJDdqWMwDPar6S0YlCqdPuYYQljQ45hHW8liLBU1t8CzRVwYMy5GLm-9DmTMZCoSXMgfUa01CzAeNxazntueSD3CViSVAIk39iPBin0SHet02X0weHh9e4oYeqGNsiMc",
+  "requestBodyUtf8": "{\"enc\":\"ZGVmZ2hpamtsbW5v7DTMKe3fRO4H2OmSeAa3JeZzyXyedsdnyn0JtaPnGi7d3zF5t16rQfkCvbsHlRAhPflpWYYZ-ka_uIx_5sUYgAcgw5L0MqHkuxs023rbuNK2Ax_y9FcBJDdqWMwDPar6S0YlCqdPuYYQljQ45hHW8liLBU1t8CzRVwYMy5GLm-9DmTMZCoSXMgfUa01CzAeNxazntueSD3CViSVAIk39iPBin0SHet02X0weHh9e4oYeqGNsiMc\"}"
+ },
+ "vector3b_answer_record": {
+  "requestId": "r-00000000000000a2",
+  "Pezhai-Nonce": "ICEiIyQlJicoKSorLC0uLw",
+  "status": 200,
+  "rawTarget": "/v1/keys/siaara/store-kek/unwrap",
+  "plaintextUtf8": "{\"plaintextKey\":\"yMnKy8zNzs_Q0dLT1NXW19jZ2tvc3d7f4OHi4-Tl5uc\",\"key\":{\"name\":\"siaara/store-kek\",\"version\":1,\"algorithm\":\"AES-256\",\"fingerprint\":\"sha256:00112233445566778899aabbccddeeff\"}}",
+  "nonce12_hex": "78797a7b7c7d7e7f80818283",
+  "aad_hex": "70657a6861692d7265732d763100722d3030303030303030303030303030613200494345694979516c4a69636f4b536f724c4330754c7700323030002f76312f6b6579732f7369616172612f73746f72652d6b656b2f756e77726170",
+  "record_b64url": "eHl6e3x9fn-AgYKD-5E-5wSeVf71NSI3OJqpFqveKZNhrzd-nd5sQ4nnPw8O_PGy6vxgWOj2D0LRVz7FCGEtze3aMIsTnWhaGdr7qr1nlJAPN2cR7oiU-zTr9Et97-dagxz0_S256o9TuvWB4kqaTeBlu6MVStaKGer-369nO7wCzaXNnEUAPJ0e5QiZ6sdWBV-qXyw0hu8n_ypj945qfH5H51s705jB45lQW1m2JnWkom7yHCfRlA1kB_iU1v61VYOz6Hv19IsY99lTVCembauppI6KYA",
+  "responseBodyUtf8": "{\"api\":\"pezhai/1\",\"instance\":\"pzh-kat\",\"node\":\"primary\",\"requestId\":\"r-00000000000000a2\",\"nonce\":\"ICEiIyQlJicoKSorLC0uLw\",\"auditRef\":\"a-000000102\",\"serverTime\":\"2026-12-14T10:00:05Z\",\"result\":{\"enc\":\"eHl6e3x9fn-AgYKD-5E-5wSeVf71NSI3OJqpFqveKZNhrzd-nd5sQ4nnPw8O_PGy6vxgWOj2D0LRVz7FCGEtze3aMIsTnWhaGdr7qr1nlJAPN2cR7oiU-zTr9Et97-dagxz0_S256o9TuvWB4kqaTeBlu6MVStaKGer-369nO7wCzaXNnEUAPJ0e5QiZ6sdWBV-qXyw0hu8n_ypj945qfH5H51s705jB45lQW1m2JnWkom7yHCfRlA1kB_iU1v61VYOz6Hv19IsY99lTVCembauppI6KYA\"},\"notices\":[],\"error\":null,\"signed\":true}",
+  "signedTextUtf8": "pezhai-answer-v1\npzh-kat\nprimary\nr-00000000000000a2\nICEiIyQlJicoKSorLC0uLw\nPOST\n/v1/keys/siaara/store-kek/unwrap\n200\n2026-12-14T10:00:05Z\n9Kfue3zrh82c1BPLx-IHdWTgbsnYngvG_Pt5BkejWYA",
+  "Pezhai-Signature": "kid=answer-v1; sig=7s2Bfv59X9sPSWjdJwqFktKjdSvQ6cBOEV2gHsOoqbh5-SFsnGFYLzI_b7Ht2EvJdiEnOh4zLCaj67yqfsBTYA"
+ },
+ "vector4_proof": {
+  "method": "POST",
+  "rawTarget": "/v1/keys/siaara/store-kek/unwrap",
+  "Pezhai-Nonce": "ICEiIyQlJicoKSorLC0uLw",
+  "t": 1797242405,
+  "bodyUtf8": "{\"enc\":\"ZGVmZ2hpamtsbW5v7DTMKe3fRO4H2OmSeAa3JeZzyXyedsdnyn0JtaPnGi7d3zF5t16rQfkCvbsHlRAhPflpWYYZ-ka_uIx_5sUYgAcgw5L0MqHkuxs023rbuNK2Ax_y9FcBJDdqWMwDPar6S0YlCqdPuYYQljQ45hHW8liLBU1t8CzRVwYMy5GLm-9DmTMZCoSXMgfUa01CzAeNxazntueSD3CViSVAIk39iPBin0SHet02X0weHh9e4oYeqGNsiMc\"}",
+  "bodySha256_b64url": "lVL6x6yp4f5ZBqUTA9ruBvwAxRDxHV1f04j9a6Mx-mc",
+  "macInputUtf8": "pezhai-proof-v1\nPOST\n/v1/keys/siaara/store-kek/unwrap\nICEiIyQlJicoKSorLC0uLw\n1797242405\nlVL6x6yp4f5ZBqUTA9ruBvwAxRDxHV1f04j9a6Mx-mc",
+  "mac_b64url": "5NNVutFVuILi0tGyEJvolpel2OMDIghMoO-GqB0Y15Q",
+  "header": "Pezhai-Proof: t=1797242405; mac=5NNVutFVuILi0tGyEJvolpel2OMDIghMoO-GqB0Y15Q"
+ },
+ "verified": "Generated independently with Python 'cryptography'; then every deterministic value (signed text, EC point, salt, info x3, kReq/kRes/kProof, bind, both AADs, both records, proof mac) was recomputed with the Pezhai.Client rc3 code (ProtectedChannel, AnswerText; unchanged in rc4) and matched byte for byte. The three ECDSA signatures (answer 1, answer 3b, assertion) verify with the public keys given. Only the rc3 DLL's code was used, no real vault, all keys fake.",
+ "howToCheck": [
+  "1 build signedTextUtf8 from the response and compare; verify Pezhai-Signature with answerPublicSpki (P1363, SHA-256)",
+  "2 from the fixed client private key and spk derive salt, prk, info and the three keys; compare hex",
+  "3 seal the plaintext with kReq/kRes, nonce12 and aad; compare record_b64url; also open the given record",
+  "4 recompute macInputUtf8 and the mac"
+ ]
+}

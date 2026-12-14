@@ -3,7 +3,7 @@
 using System.Diagnostics;
 using Siaara.Viewer.Core.Logging;
 
-namespace Siaara.Viewer.Host;
+namespace Siaara.Viewer.Launcher;
 
 /// <summary>
 /// Decision A1, option (a): open the window in the installed browser. Edge or Chrome / Chromium

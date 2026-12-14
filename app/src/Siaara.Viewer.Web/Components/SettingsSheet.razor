@@ -16,7 +16,11 @@
             <input type="number" step="1" min="1" max="120" @bind="_stackFps" />
         </label>
         <label><input type="checkbox" @bind="_linear" /> Smooth (bilinear) interpolation when zoomed</label>
-        <p class="muted small">Settings file: @Rt.Settings.FilePath<br />Window presets and overlay templates per modality are edited in that file.</p>
+        @if (_error is not null)
+        {
+            <div class="err" role="alert">@_error</div>
+        }
+        <p class="muted small">Window presets and overlay templates per modality are kept in the settings (encrypted).</p>
         <div class="row end">
             <button class="btn" @onclick="OnClose">Cancel</button>
             <button class="btn primary" @onclick="Save">Save</button>
@@ -31,10 +35,11 @@
     private double _calibration = 1;
     private double _stackFps = 10;
     private bool _linear = true;
+    private string? _error;
 
     protected override void OnInitialized()
     {
-        var p = Rt.Settings.Current;
+        var p = Rt.CurrentPrefs;
         _theme = p.Theme;
         _store = p.StoreRoot;
         _calibration = p.DisplayCalibration;
@@ -44,14 +49,23 @@
 
     private async Task Save()
     {
-        Rt.UpdateSettings(p =>
+        try
         {
-            p.Theme = _theme == "light" ? "light" : "dark";
-            p.StoreRoot = string.IsNullOrWhiteSpace(_store) ? null : _store.Trim();
-            p.DisplayCalibration = Math.Clamp(_calibration, 0.1, 10);
-            p.StackCineFps = Math.Clamp(_stackFps, 1, 120);
-            p.LinearInterpolation = _linear;
-        });
+            Rt.UpdateSettings(p =>
+            {
+                p.Theme = _theme == "light" ? "light" : "dark";
+                p.StoreRoot = string.IsNullOrWhiteSpace(_store) ? null : _store.Trim();
+                p.DisplayCalibration = Math.Clamp(_calibration, 0.1, 10);
+                p.StackCineFps = Math.Clamp(_stackFps, 1, 120);
+                p.LinearInterpolation = _linear;
+            });
+        }
+        catch (UnauthorizedAccessException e)
+        {
+            // B18: a machine setting (here the store folder) changed by a user who is not an admin; nothing was saved.
+            _error = e.Message;
+            return;
+        }
         await OnClose.InvokeAsync().ConfigureAwait(true);
     }
 }

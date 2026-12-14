@@ -8,7 +8,7 @@ using Siaara.Viewer.Core.Settings;
 
 namespace Siaara.Viewer.Core.Platform;
 
-/// <summary>Keeps the secrets of network nodes (passwords, bearer tokens, key-file passwords) outside settings.json.</summary>
+/// <summary>Keeps the secrets of network nodes (passwords, bearer tokens, key-file passwords) outside the settings file.</summary>
 public interface ISecretStore
 {
     /// <summary>How the secrets are protected, for the settings page and the audit log.</summary>
@@ -40,7 +40,7 @@ public interface ISecretStore
 /// </summary>
 public static class SecretStores
 {
-    /// <summary>The store of the running OS.</summary>
+    /// <summary>The earlier per-user store of the running OS (read by the migration of an existing install, B28).</summary>
     /// <param name="folder">The app's secrets folder (created owner-only).</param>
     /// <returns>The store.</returns>
     public static ISecretStore ForCurrentOs(string folder)
@@ -53,7 +53,21 @@ public static class SecretStores
         return OperatingSystem.IsMacOS() ? new MacStore(folder) : new FileStore(folder);
     }
 
-    /// <summary>Always the encrypted-file form (what Linux uses; tests).</summary>
+    /// <summary>
+    /// The agent's secret store (M3 Step 1, B20, Q4 A): one envelope file per secret under the install's key ring,
+    /// owned by the account the agent runs as; desktop users never hold them.
+    /// </summary>
+    /// <param name="folder">The secrets folder (created owner-only).</param>
+    /// <param name="files">Encrypted file access.</param>
+    /// <returns>The store.</returns>
+    public static ISecretStore Protected(string folder, Crypto.ProtectedFiles files)
+    {
+        ArgumentNullException.ThrowIfNull(files);
+        OwnerOnly.CreateDirectory(folder);
+        return new ProtectedStore(folder, files);
+    }
+
+    /// <summary>Always the earlier per-user encrypted-file form (read by the migration; tests).</summary>
     /// <param name="folder">Folder.</param>
     /// <returns>The store.</returns>
     public static ISecretStore EncryptedFiles(string folder)
@@ -70,6 +84,43 @@ public static class SecretStores
             throw new ArgumentException("Secret ids are lower-case letters, digits, '.' and '-'.", nameof(id));
         }
         return id;
+    }
+
+    private sealed class ProtectedStore(string folder, Crypto.ProtectedFiles files) : ISecretStore
+    {
+        private const string Kind = "secret";
+
+        public string Protection => "encrypted under the install's key-encryption key";
+
+        private string PathOf(string id) => Path.Combine(folder, CheckId(id) + ".enc");
+
+        public string? Read(string id)
+        {
+            byte[]? clear = files.Read(PathOf(id), Kind, id);
+            if (clear is null)
+            {
+                return null;
+            }
+            string value = Encoding.UTF8.GetString(clear);
+            CryptographicOperations.ZeroMemory(clear);
+            return value;
+        }
+
+        public void Write(string id, string value)
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            byte[] clear = Encoding.UTF8.GetBytes(value);
+            try
+            {
+                files.Write(PathOf(id), Kind, id, clear);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(clear);
+            }
+        }
+
+        public void Delete(string id) => Crypto.ProtectedFiles.Delete(PathOf(id));
     }
 
     private sealed class FileStore(string folder) : ISecretStore

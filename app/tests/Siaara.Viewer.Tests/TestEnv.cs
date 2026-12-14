@@ -23,13 +23,13 @@ internal sealed class TestEnv : IDisposable
         Paths.EnsureCreated();
         Scheduler = new ToolkitScheduler();
         Store = StoreService.Open(Path.Combine(Root, "store"), Scheduler);
-        Settings = new SettingsStore(Paths.SettingsFile);
-        Audit = new AuditLog(Paths.AuditFile, AuditKeys.KeyFile);
+        Settings = new SettingsStore(Paths.SettingsFile, TestKeys.Files);
+        Audit = TestKeys.NewAudit(Paths.AuditFile);
         Cache = new RenderCache(Scheduler, 512L * 1024 * 1024, 32);
-        Annotations = new AnnotationStore(Paths.AnnotationFolder, "tester");
+        Annotations = new AnnotationStore(Paths.AnnotationFolder, "tester", TestKeys.Files);
         Import = new ImportService(Store, Scheduler, Audit);
         Services = new ViewerServices(Store, Cache, Scheduler, Settings, Annotations, Audit);
-        Network = new Core.Network.NetworkServices(Settings, Core.Platform.SecretStores.EncryptedFiles(Paths.SecretsFolder), Store, Audit);
+        Network = new Core.Network.NetworkServices(Settings, Core.Platform.SecretStores.Protected(Paths.SecretsFolder, TestKeys.Files), Store, Audit);
     }
 
     public Core.Network.NetworkServices Network { get; }

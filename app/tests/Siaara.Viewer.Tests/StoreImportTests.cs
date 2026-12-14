@@ -187,7 +187,7 @@ internal static class StoreImportTests
             T.Check(stop.Elapsed.TotalMilliseconds < 200);
             T.Check(pr.Cancelled && pr.Finished);
             T.Check(pr.Added < 1500);
-            T.Check(AuditLog.ReadEvents(env.Paths.AuditFile).Contains("import"));
+            T.Check(AuditLog.ReadEvents(env.Paths.AuditFile, TestKeys.Files).Contains("import"));
         });
 
         T.Case("import: a duplicate keeps the existing copy; index in place references the file", async () =>
