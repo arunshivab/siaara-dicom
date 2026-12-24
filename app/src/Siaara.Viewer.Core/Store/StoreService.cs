@@ -246,6 +246,36 @@ public sealed class StoreService : IDisposable
             .Select(r => new InstanceRow(r.SopInstanceUid, r.FilePath, r.InstanceNumber, Math.Max(1, r.NumberOfFrames), r.HasPixelData))
             .ToArray(), cancellationToken);
 
+    /// <summary>
+    /// Adds an instance from memory for an import (B28) and checks it: the stored file must hold exactly the bytes given
+    /// (SHA-256 before and after). A duplicate keeps the stored copy and says whether it is the same.
+    /// </summary>
+    /// <param name="data">The instance's bytes (a Part 10 file).</param>
+    /// <param name="cancellationToken">Token.</param>
+    /// <returns>What happened.</returns>
+    public Task<InstanceImport> ImportInstanceAsync(byte[] data, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+        return _scheduler.RunAsync(WorkPool.Import, _ =>
+        {
+            string before = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(data));
+            (string sop, string series) = TkStore.InstanceUids(data);
+            TkAddOutcome outcome = Store.AddMemory(data);
+            TkRecord? row = Store.GetInstances(series).FirstOrDefault(r => r.SopInstanceUid == sop);
+            if (row is null || string.IsNullOrEmpty(row.FilePath) || !File.Exists(row.FilePath))
+            {
+                return new InstanceImport(sop, outcome, false, "the store has no file for it after the add");
+            }
+            using FileStream fs = File.OpenRead(row.FilePath);
+            string after = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(fs));
+            return string.Equals(before, after, StringComparison.Ordinal)
+                ? new InstanceImport(sop, outcome, true, null)
+                : new InstanceImport(sop, outcome, false, outcome == TkAddOutcome.KeptExisting
+                    ? "the store already held a different copy with this SOP Instance UID (kept, not replaced)"
+                    : "the stored file differs from the bytes imported");
+        }, cancellationToken);
+    }
+
     /// <summary>SOP Instance UIDs of a study (to release cached handles before a delete).</summary>
     /// <param name="studyInstanceUid">Study.</param>
     /// <param name="cancellationToken">Token.</param>
@@ -318,3 +348,10 @@ public sealed class StoreEventArgs : EventArgs
     /// <summary>The event.</summary>
     public StoreEvent Event { get; }
 }
+
+/// <summary>One imported instance (B28).</summary>
+/// <param name="SopInstanceUid">Its SOP Instance UID.</param>
+/// <param name="Outcome">Added, or a duplicate whose stored copy was kept.</param>
+/// <param name="Verified">The stored file holds exactly the bytes imported.</param>
+/// <param name="Problem">Why not, in plain words.</param>
+public sealed record InstanceImport(string SopInstanceUid, TkAddOutcome Outcome, bool Verified, string? Problem);

@@ -37,7 +37,10 @@
         </div>
         <div class="actions">
             <button class="btn primary" disabled="@(!CanOpen)" @onclick="OpenSelected">Open</button>
-            <button class="btn" @onclick="() => _importOpen = true">Import</button>
+            @if (ViewerRuntime.MayImport)
+            {
+                <button class="btn" @onclick="() => _importOpen = true">Import</button>
+            }
             <button class="btn send" disabled="@(_source.Length > 0 || _selected is null)" @onclick="() => _sendOpen = true">Send</button>
             <button class="btn network" @onclick="() => _networkOpen = true">Network</button>
             <button class="btn activity-toggle" @onclick="() => _activityOpen = !_activityOpen">Activity@(_active > 0 ? " (" + _active.ToString(CultureInfo.InvariantCulture) + ")" : "")</button>
@@ -52,6 +55,13 @@
         <div class="banner warning" role="alert">
             <span>@warning (@Rt.Paths.BaseFolder)</span>
             <button class="btn" @onclick="() => _warningClosed = true">Dismiss</button>
+        </div>
+    }
+    @if (Rt.DamagedFilesWarning is string damaged && !_damagedClosed)
+    {
+        <div class="banner warning" role="alert">
+            <span>@damaged</span>
+            <button class="btn" @onclick="() => _damagedClosed = true">Dismiss</button>
         </div>
     }
 
@@ -137,7 +147,7 @@
     private int? _exactTotal;
     private StudyRow? _selected;
     private readonly HashSet<string> _new = new(StringComparer.Ordinal);
-    private bool _importOpen, _settingsOpen, _aboutOpen, _warningClosed;
+    private bool _importOpen, _settingsOpen, _aboutOpen, _warningClosed, _damagedClosed;
     // Networking: "" is the local store, else a node id.
     private string _source = "";
     private IReadOnlyList<NodeRef> _nodes = [];

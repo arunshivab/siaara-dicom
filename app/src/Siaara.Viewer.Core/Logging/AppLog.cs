@@ -72,14 +72,27 @@ public static partial class PhiRedactor
 }
 
 /// <summary>
-/// The app's log: one text file per run day, every line through <see cref="PhiRedactor"/>. Toolkit
-/// diagnostics flagged as possibly holding patient data are counted, never written.
+/// The app's log, every line through <see cref="PhiRedactor"/>. Toolkit diagnostics flagged as possibly holding patient
+/// data are counted, never written. Lines are stored as records of the envelope format (M3 Step 1, B20, A3): a new
+/// file per start, per UTC day and per <see cref="MaxFileBytes"/> (siaara-&lt;UTC start&gt;-&lt;process&gt;-&lt;n&gt;.rec), each
+/// closed with a closing record when the next one starts or the app stops. Works while the key ring is locked
+/// (write-only, B22). <c>siaara-agent logs</c> reads them back.
 /// </summary>
 public static class AppLog
 {
+    /// <summary>File kind and logical name of the app log in the envelope format.</summary>
+    public const string Kind = "applog";
+
     private static readonly Lock s_gate = new();
-    private static StreamWriter? s_writer;
+    private static Crypto.RecordWriter? s_writer;
+    private static Crypto.KeyRing? s_ring;
+    private static string? s_folder;
+    private static string s_day = "";
+    private static int s_part;
     private static long s_droppedPhi;
+
+    /// <summary>Size at which a new log file is started.</summary>
+    public static long MaxFileBytes { get; set; } = 32L * 1024 * 1024;
 
     /// <summary>Minimum level written.</summary>
     public static LogLevel MinimumLevel { get; set; } = LogLevel.Information;
@@ -104,19 +117,67 @@ public static class AppLog
 
     private static readonly Queue<string> s_recent = new();
 
-    /// <summary>Starts writing to a folder (logs/siaara-viewer-YYYYMMDD.log).</summary>
+    /// <summary>Starts writing encrypted log files to a folder (owner-only).</summary>
     /// <param name="folder">Log folder.</param>
-    public static void Open(string folder)
+    /// <param name="ring">The install's key ring (open or locked).</param>
+    public static void Open(string folder, Crypto.KeyRing ring)
     {
+        ArgumentNullException.ThrowIfNull(ring);
         Platform.OwnerOnly.CreateDirectory(folder);
-        string file = Path.Combine(folder, "siaara-viewer-" + DateTime.UtcNow.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".log");
-        // Owner-only from the create call on (0600 / owner-only ACL).
-        FileStream fs = Platform.OwnerOnly.OpenAppend(file, FileShare.ReadWrite);
+        if (!OperatingSystem.IsWindows())
+        {
+            // Files an earlier version left with a wider mode are narrowed (their content is not touched).
+            foreach (string f in Directory.GetFiles(folder))
+            {
+                if ((File.GetUnixFileMode(f) & Platform.OwnerOnly.GroupOrOther) != 0)
+                {
+                    File.SetUnixFileMode(f, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                }
+            }
+        }
         lock (s_gate)
         {
-            s_writer?.Dispose();
-            s_writer = new StreamWriter(fs, new UTF8Encoding(false)) { AutoFlush = true };
+            CloseWriter();
+            s_ring = ring;
+            s_folder = folder;
+            s_part = 0;
+            StartFile();
         }
+    }
+
+    /// <summary>The log files of a folder, oldest first.</summary>
+    /// <param name="folder">Log folder.</param>
+    /// <returns>Paths.</returns>
+    public static IReadOnlyList<string> Files(string folder) =>
+        Directory.Exists(folder) ? [.. Directory.GetFiles(folder, "siaara-*.rec").OrderBy(f => f, StringComparer.Ordinal)] : [];
+
+    // Called with s_gate held.
+    private static void StartFile()
+    {
+        DateTime now = DateTime.UtcNow;
+        s_day = now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+        s_part++;
+        string file = Path.Combine(s_folder!, "siaara-" + now.ToString("yyyyMMddTHHmmssfff", CultureInfo.InvariantCulture) + "Z-"
+            + Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + "-" + s_part.ToString(CultureInfo.InvariantCulture) + ".rec");
+        s_writer = Crypto.RecordWriter.Create(s_ring!, file, Kind, Kind);
+    }
+
+    // Called with s_gate held.
+    private static void CloseWriter()
+    {
+        if (s_writer is null)
+        {
+            return;
+        }
+        try
+        {
+            s_writer.Close("lines=" + s_writer.Count.ToString(CultureInfo.InvariantCulture));
+        }
+        catch (IOException)
+        {
+            s_writer.Dispose();
+        }
+        s_writer = null;
     }
 
     /// <summary>Routes the toolkit's diagnostics here (PHI-flagged messages are dropped).</summary>
@@ -151,6 +212,12 @@ public static class AppLog
             }
             try
             {
+                if (s_writer is not null && (s_writer.Length >= MaxFileBytes
+                    || !string.Equals(s_day, DateTime.UtcNow.ToString("yyyyMMdd", CultureInfo.InvariantCulture), StringComparison.Ordinal)))
+                {
+                    CloseWriter();
+                    StartFile();
+                }
                 s_writer?.WriteLine(line);
             }
             catch (IOException)
@@ -201,13 +268,13 @@ public static class AppLog
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
-    /// <summary>Stops writing.</summary>
+    /// <summary>Stops writing (the current file gets its closing record).</summary>
     public static void Close()
     {
         lock (s_gate)
         {
-            s_writer?.Dispose();
-            s_writer = null;
+            CloseWriter();
+            s_ring = null;
         }
     }
 

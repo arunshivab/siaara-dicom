@@ -35,12 +35,21 @@ internal sealed record HostOptions
     public bool Verbose { get; init; }
     /// <summary>Serve as 127.0.0.1 with a port-named cookie instead of a random *.localhost name (the documented fallback).</summary>
     public bool IpHost { get; init; }
-    /// <summary>Audit key source (tests use the key file); null = the OS key store.</summary>
-    public IAuditKeySource? AuditKeys { get; init; }
+    /// <summary>The install's key ring, already open (tests); null = opened from the data folder with the provider it records.</summary>
+    public Core.Crypto.KeyRing? Ring { get; init; }
     /// <summary>Peer-user check (tests replace it to act as another user); null = the one of this OS.</summary>
     public Core.Platform.IPeerUserCheck? Peers { get; init; }
 
-    /// <summary>Secret store for node passwords (tests use encrypted files so they never touch the keychain); null = the OS store.</summary>
+    /// <summary>Check that connections come from this OS user (per-user and foreground; off in service mode, B15).</summary>
+    public bool PeerCheck { get; init; } = true;
+
+    /// <summary>Keep personal settings per OS user (service mode, B17).</summary>
+    public bool PerUserSettings { get; init; }
+
+    /// <summary>The web page's port: null = the settings' choice (D6: 0 = random at each start).</summary>
+    public int? WebPort { get; init; }
+
+    /// <summary>Secret store for node passwords; null = the encrypted store under the key ring.</summary>
     public Core.Platform.ISecretStore? Secrets { get; init; }
 }
 
@@ -106,7 +115,14 @@ internal sealed class RunningViewer : IAsyncDisposable
         Runtime.Audit.Dispose();
         Security.Dispose();
         _scheduler.Dispose();
+        if (OwnsRing)
+        {
+            Runtime.Files.Ring.Dispose();
+        }
     }
+
+    /// <summary>True when the host opened the key ring itself (and closes it).</summary>
+    internal bool OwnsRing { get; init; }
 }
 
 /// <summary>Counts Blazor circuits for the idle exit.</summary>
@@ -165,10 +181,27 @@ internal static class ViewerHost
         }
         AppPaths paths = o.DataDir is null ? AppPaths.ForCurrentUser() : new AppPaths(o.DataDir);
         paths.EnsureCreated();
-        AppLog.Open(paths.LogFolder);
+        // Owned by the RunningViewer when the host opened it (disposed with it, or in the finally below on failure).
+#pragma warning disable CA2000
+        Core.Crypto.KeyRing ring = o.Ring ?? Core.Crypto.KeySetup.Open(paths);
+#pragma warning restore CA2000
+        AppLog.Open(paths.LogFolder, ring);
         AppLog.EchoToConsole = o.Verbose;
         AppLog.AttachToolkit();
-        var settings = new SettingsStore(paths.SettingsFile);
+        if (!ring.IsAvailable)
+        {
+            // Writing would continue write-only, but the settings (store folder, receiver) cannot be read: the
+            // "data locked" state of the agent (retrying, page banner) comes with the agent itself.
+            AppLog.Warn("keys", "the key-encryption key is locked: " + ring.LockedReason);
+            if (o.Ring is null)
+            {
+                ring.Dispose();
+            }
+            throw new Core.Crypto.KeyLockedException("The SIAARA data is locked: " + ring.LockedReason + ".");
+        }
+        bool started = false;
+        var files = new Core.Crypto.ProtectedFiles(ring);
+        var settings = new SettingsStore(paths.SettingsFile, files);
         string storeRoot = o.StoreRoot ?? settings.Current.StoreRoot ?? paths.DefaultStoreRoot;
         ToolkitScheduler? scheduler = null;
         StoreService? store = null;
@@ -179,8 +212,13 @@ internal static class ViewerHost
         {
             scheduler = new ToolkitScheduler();
             store = StoreService.Open(storeRoot, scheduler);
-            audit = new AuditLog(paths.AuditFile, o.AuditKeys ?? AuditKeys.OsStore);
-            runtime = new ViewerRuntime(paths, settings, scheduler, store, audit, o.Secrets);
+            audit = new AuditLog(paths.AuditFile, AuditKeys.UnderKeyRing(files), files);
+            AuditDamagedFiles(files, audit);
+            if (ring.CopyProblem is not null)
+            {
+                audit.Append("key.ring-copy-damaged", AuditOutcome.Failure, null, ring.CopyProblem);
+            }
+            runtime = new ViewerRuntime(paths, settings, scheduler, store, audit, files, o.Secrets) { PerUserSettings = o.PerUserSettings };
             app = await BuildAndStartAsync(runtime, o, args).ConfigureAwait(false);
             LaunchSecurity security = app.Services.GetRequiredService<LaunchSecurity>();
             audit.Append("app.start", AuditOutcome.Success, new Dictionary<string, string>
@@ -193,6 +231,7 @@ internal static class ViewerHost
                 ["host"] = security.IpHost ? "ip" : "localhost-name",
                 ["peerCheck"] = security.PeerCheckMethod,
                 ["auditKey"] = audit.KeyProtection.ToString(),
+                ["keyStore"] = ring.RootKeyId,
             });
             if (runtime.DataFolderWarning is not null)
             {
@@ -207,16 +246,21 @@ internal static class ViewerHost
                 AppLog.Warn("security", "serving as 127.0.0.1: the session cookie is visible to other programs listening on 127.0.0.1");
             }
             AppLog.Info("host", "listening on the loopback interface; peer check: " + security.PeerCheckMethod);
-            var running = new RunningViewer(app, runtime, security, scheduler);
+            var running = new RunningViewer(app, runtime, security, scheduler) { OwnsRing = o.Ring is null };
             if (o.IdleExit is TimeSpan idle)
             {
                 running.WatchIdle(app.Services.GetRequiredService<CircuitCounter>(), idle);
             }
             (app, runtime, audit, store, scheduler) = (null, null, null, null, null);
+            started = true;
             return running;
         }
         finally
         {
+            if (!started && o.Ring is null)
+            {
+                ring.Dispose();
+            }
             if (app is not null)
             {
                 await app.DisposeAsync().ConfigureAwait(false);
@@ -228,11 +272,28 @@ internal static class ViewerHost
         }
     }
 
+    // Damaged files found before the audit log was open are written now; later ones as they are found (B25).
+    private static void AuditDamagedFiles(Core.Crypto.ProtectedFiles files, AuditLog audit)
+    {
+        void Write(Core.Crypto.DamagedFile d) => audit.Append("file.damaged", AuditOutcome.Failure, new Dictionary<string, string>
+        {
+            ["kind"] = d.Kind,
+            ["file"] = audit.PathReference(d.Path),
+            ["keptAs"] = Path.GetFileName(d.KeptAs),
+            ["rolledBack"] = d.RolledBackTo is null ? "no" : "yes",
+        }, d.Problem);
+        foreach (Core.Crypto.DamagedFile d in files.DamagedFiles)
+        {
+            Write(d);
+        }
+        files.Damaged += (_, e) => Write(e.File);
+    }
+
     private static async Task<WebApplication> BuildAndStartAsync(ViewerRuntime runtime, HostOptions o, string[]? args)
     {
         // Owned by the RunningViewer (disposed with it); the service container only holds a reference.
 #pragma warning disable CA2000
-        var security = new LaunchSecurity(runtime.Audit, o.Peers, o.IpHost);
+        var security = new LaunchSecurity(runtime.Audit, o.Peers, o.IpHost, o.PeerCheck);
 #pragma warning restore CA2000
         WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
@@ -247,7 +308,7 @@ internal static class ViewerHost
         builder.WebHost.ConfigureKestrel(k =>
         {
             // Bound to 127.0.0.1 only, whatever host name the app is served under. HTTP/1.1 only (no TLS, so no HTTP/2).
-            k.Listen(IPAddress.Loopback, 0, l => l.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1);
+            k.Listen(IPAddress.Loopback, o.WebPort ?? runtime.Settings.Current.Agent.WebPort, l => l.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1);
             k.AddServerHeader = false;
             k.Limits.MaxRequestBodySize = 1024 * 1024;
             // One user, a few windows: a browser keeps at most six connections per host, plus one socket per

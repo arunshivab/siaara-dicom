@@ -1,6 +1,7 @@
 @* SIAARA Viewer. Copyright (c) Sthraas Intelligence Pvt Ltd. Activity: retrieves, sends and arriving images. Redrawn at most ten times a second. *@
 @implements IDisposable
 @inject ViewerRuntime Rt
+@inject Siaara.Viewer.Web.Security.CircuitUser Me
 <aside class="activity" aria-label="Activity">
     <div class="row">
         <strong>Activity</strong>
@@ -23,9 +24,9 @@
                     <span class="muted small">@j.NodeName</span>
                     <span class="spacer"></span>
                     <span class="job-state">@StateText(st)</span>
-                    @if (!j.IsFinished && j.Kind != NetworkJobKind.Receive)
+                    @if (!j.IsFinished && j.Kind != NetworkJobKind.Receive && j.CanBeCancelledBy(Me.User))
                     {
-                        <button class="btn" @onclick="() => j.Cancel()">Cancel</button>
+                        <button class="btn" @onclick="() => Cancel(j)">Cancel</button>
                     }
                     @if (j.CanRetry)
                     {
@@ -71,16 +72,35 @@
 
     protected override void OnInitialized()
     {
-        _jobs = Rt.Network.Jobs.Snapshot();
+        _jobs = Rt.Network.Jobs.SnapshotFor(Me.User);
         Rt.Network.Jobs.Changed += OnChanged;
     }
 
     private void OnChanged(object? sender, EventArgs e) =>
         Siaara.Viewer.Core.Logging.AppLog.Observe(InvokeAsync(() =>
         {
-            _jobs = Rt.Network.Jobs.Snapshot();
+            _jobs = Rt.Network.Jobs.SnapshotFor(Me.User);
             StateHasChanged();
         }), "activity", "refreshing the activity list");
+
+    // B19: a user cancels their own jobs; an admin any job, and that is audited as job.cancel_by_admin.
+    private void Cancel(NetworkJob j)
+    {
+        if (!j.CanBeCancelledBy(Me.User))
+        {
+            _error = "Only the user who started this job, or a SIAARA admin, can cancel it.";
+            return;
+        }
+        j.Cancel();
+        if (Me.User is { } me && j.Owner is { } owner && owner.UserId != me.UserId)
+        {
+            Rt.Audit.Append("job.cancel_by_admin", Siaara.Viewer.Core.Audit.AuditOutcome.Success, new Dictionary<string, string>
+            {
+                ["job"] = j.Id,
+                ["startedBy"] = owner.AuditName,
+            });
+        }
+    }
 
     private void Retry(NetworkJob j)
     {
@@ -92,7 +112,7 @@
         {
             _error = NetworkText.Describe(e);
         }
-        _jobs = Rt.Network.Jobs.Snapshot();
+        _jobs = Rt.Network.Jobs.SnapshotFor(Me.User);
     }
 
     private static string Sentence(string s) => s.Length == 0 ? s : char.ToUpperInvariant(s[0]) + s[1..] + (s.EndsWith('.') ? "" : ".");

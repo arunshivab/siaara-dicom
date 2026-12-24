@@ -32,8 +32,8 @@ internal sealed class FixedPeerCheck(PeerOwner owner) : IPeerUserCheck
 /// <summary>
 /// Starts the real host for tests and talks to it the way a browser does: the request names the
 /// app's random *.localhost host (Host header, Origin), the TCP connection goes to 127.0.0.1 and the
-/// port, as a browser's own resolver would have it. The audit key is the key file, so no test
-/// touches the keychain or DPAPI except the one that is about them.
+/// port, as a browser's own resolver would have it. The key ring is the shared test ring (TestKeys), so no
+/// test touches the keychain, DPAPI or a TPM except the ones that are about them.
 /// </summary>
 internal static class TestHost
 {
@@ -42,16 +42,34 @@ internal static class TestHost
         {
             DataDir = dataDir,
             MapStaticAssets = false,
-            AuditKeys = AuditKeys.KeyFile,
+            Ring = TestKeys.Ring,
             Peers = peers,
             IpHost = ipHost,
-            Secrets = SecretStores.EncryptedFiles(Path.Combine(dataDir, "secrets")),
         });
 
-    public static string AuditFile(string dataDir) => Path.Combine(dataDir, "audit", "audit.jsonl");
+    /// <summary>The session cookie value a launch response set, or null.</summary>
+    public static string? CookieFrom(HttpResponseMessage launch, RunningViewer v)
+    {
+        if (!launch.Headers.TryGetValues("Set-Cookie", out IEnumerable<string>? values))
+        {
+            return null;
+        }
+        foreach (string c in values)
+        {
+            string prefix = v.Security.CookieName + "=";
+            if (c.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                int end = c.IndexOf(';', StringComparison.Ordinal);
+                return end < 0 ? c[prefix.Length..] : c[prefix.Length..end];
+            }
+        }
+        return null;
+    }
+
+    public static string AuditFile(string dataDir) => Path.Combine(dataDir, "audit", "audit.rec");
 
     public static IReadOnlyList<AuditEntry> Alerts(string dataDir, string kind) =>
-        [.. AuditLog.ReadEntries(AuditFile(dataDir)).Where(e => e.Event == AuditLog.SecurityAlert && e.Data.TryGetValue("kind", out string? k) && k == kind)];
+        [.. AuditLog.ReadEntries(AuditFile(dataDir), TestKeys.Files).Where(e => e.Event == AuditLog.SecurityAlert && e.Data.TryGetValue("kind", out string? k) && k == kind)];
 
     // Connects to the loopback interface whatever the host name in the address is.
     private static SocketsHttpHandler Handler(int port) => new()

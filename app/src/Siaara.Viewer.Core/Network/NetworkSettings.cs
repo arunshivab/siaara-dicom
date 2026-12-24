@@ -26,7 +26,7 @@ public enum WebAuthKind
     Bearer,
 }
 
-/// <summary>TLS settings of a node or of our SCP (settings.json). The password of the PKCS#12 file is in the secret
+/// <summary>TLS settings of a node or of our SCP (the settings file). The password of the PKCS#12 file is in the secret
 /// store. There is no setting that switches certificate checks off.</summary>
 public sealed class TlsSetting
 {
@@ -42,7 +42,7 @@ public sealed class TlsSetting
     public bool Tls13Only { get; set; }
 }
 
-/// <summary>A DIMSE node (settings.json; no secrets).</summary>
+/// <summary>A DIMSE node (the settings file; no secrets).</summary>
 public sealed class DimseNodeSetting
 {
     /// <summary>Stable id (also the prefix of the node's secret ids).</summary>
@@ -79,7 +79,7 @@ public sealed class DimseNodeSetting
     public int CommitmentWaitSeconds { get; set; } = 30;
 }
 
-/// <summary>A DICOMweb node (settings.json; no secrets).</summary>
+/// <summary>A DICOMweb node (the settings file; no secrets).</summary>
 public sealed class WebNodeSetting
 {
     /// <summary>Stable id.</summary>
@@ -98,7 +98,7 @@ public sealed class WebNodeSetting
     public int TimeoutSeconds { get; set; } = 60;
 }
 
-/// <summary>Our Storage SCP (settings.json). Off by default.</summary>
+/// <summary>Our Storage SCP (the settings file). Off by default.</summary>
 public sealed class ScpSetting
 {
     /// <summary>Start the receiver with the app.</summary>
@@ -119,7 +119,7 @@ public sealed class ScpSetting
     public bool ServeQueryRetrieve { get; set; }
 }
 
-/// <summary>Networking part of settings.json.</summary>
+/// <summary>Networking part of the settings file.</summary>
 public sealed class NetworkSetting
 {
     /// <summary>DIMSE nodes.</summary>

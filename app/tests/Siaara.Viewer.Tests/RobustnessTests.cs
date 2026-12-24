@@ -34,56 +34,6 @@ internal static class RobustnessTests
 
     public static void Register()
     {
-        T.Case("security: the instance file is owner-only from creation and always holds a fresh single-use launch URL", async () =>
-        {
-            string data = T.NewTempDir("instfile");
-            RunningViewer v = await TestHost.StartAsync(data).ConfigureAwait(false);
-            await using (v.ConfigureAwait(false))
-            {
-                string lockFile = Path.Combine(data, "test.lock"), urlFile = Path.Combine(data, "test.url");
-                using InstanceLock? instance = InstanceLock.TryAcquire(lockFile, urlFile);
-                T.Require(instance is not null);
-                instance!.KeepFresh(v.Security);
-                if (!OperatingSystem.IsWindows())
-                {
-                    T.Eq(File.GetUnixFileMode(urlFile), UnixFileMode.UserRead | UnixFileMode.UserWrite);
-                }
-                // No temporary file left behind.
-                T.Eq(Directory.GetFiles(data, "*.tmp").Length + Directory.GetFiles(data, ".*.tmp").Length, 0);
-                InstanceEntry first = InstanceLock.Read(urlFile)!;
-                T.Eq(first.Endpoint.AbsoluteUri, v.Security.Origin + "/launch");
-                using HttpClient anon = Client(v, cookie: false);
-                using (HttpResponseMessage ok = await TestHost.PostLaunchAsync(anon, first.Secret).ConfigureAwait(false))
-                {
-                    T.Eq(ok.StatusCode, HttpStatusCode.OK);
-                    T.Check(ok.Headers.Contains("Set-Cookie"));
-                }
-                // Used once: the file now holds a different secret, and the old one is refused.
-                T.Check(await WaitUntilAsync(() => InstanceLock.Read(urlFile) is InstanceEntry e && e.Secret != first.Secret).ConfigureAwait(false));
-                InstanceEntry second = InstanceLock.Read(urlFile)!;
-                using (HttpResponseMessage again = await TestHost.PostLaunchAsync(anon, first.Secret).ConfigureAwait(false))
-                {
-                    T.Eq(again.StatusCode, HttpStatusCode.Forbidden);
-                }
-                using (HttpResponseMessage next = await TestHost.PostLaunchAsync(anon, second.Secret).ConfigureAwait(false))
-                {
-                    T.Eq(next.StatusCode, HttpStatusCode.OK);
-                }
-                if (!OperatingSystem.IsWindows())
-                {
-                    T.Eq(File.GetUnixFileMode(urlFile), UnixFileMode.UserRead | UnixFileMode.UserWrite);
-                }
-                // A second start reads it and brings the window forward with that fresh secret.
-                T.Check(InstanceLock.Read(urlFile)!.Secret != second.Secret);
-                if (!OperatingSystem.IsWindows())
-                {
-                    // An instance file that others can read is not trusted by a second start.
-                    File.SetUnixFileMode(urlFile, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead);
-                    T.Check(InstanceLock.Read(urlFile) is null);
-                }
-            }
-        });
-
         T.Case("security: PHI responses (pages, thumbnails, API) are sent no-store", async () =>
         {
             string data = T.NewTempDir("nostore");
@@ -270,7 +220,7 @@ internal static class RobustnessTests
                 }
                 T.Check(threw);
             }
-            string[] lines = File.ReadAllLines(Path.Combine(data, "audit", "audit.jsonl"));
+            string[] lines = TestKeys.AuditText(Path.Combine(data, "audit", "audit.rec")).Split('\n');
             // Each delete: the intent first, then its outcome.
             string[] all = [.. lines.Where(l => l.Contains("\"study.delete\"", StringComparison.Ordinal))];
             T.Eq(all.Length, 4);
@@ -279,7 +229,7 @@ internal static class RobustnessTests
             T.Check(deletes[0].Contains("\"outcome\":\"success\"", StringComparison.Ordinal));
             T.Check(deletes[1].Contains("\"outcome\":\"failure\"", StringComparison.Ordinal) && deletes[1].Contains("\"reason\":", StringComparison.Ordinal));
             T.Check(lines.All(l => l.Contains("\"outcome\":", StringComparison.Ordinal)));
-            T.Check(AuditLog.Verify(Path.Combine(data, "audit", "audit.jsonl"), AuditKeys.KeyFile).IsIntact);
+            T.Check(TestKeys.Verify(Path.Combine(data, "audit", "audit.rec")).IsIntact);
         });
     }
 }

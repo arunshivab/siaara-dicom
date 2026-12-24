@@ -533,6 +533,39 @@ public sealed class TkStore : IDisposable
     public TkAddOutcome AddFile(string path, bool indexInPlace) =>
         (TkAddOutcome)(int)Tk.Call(() => _store.AddFile(path, DuplicatePolicy.Keep, indexInPlace ? AddMode.Reference : AddMode.Copy));
 
+    /// <summary>Adds an encoded instance from memory (a Part 10 file is stored byte for byte), keeping an existing copy of a duplicate.</summary>
+    /// <param name="data">The bytes.</param>
+    /// <returns>What happened.</returns>
+    public TkAddOutcome AddMemory(ReadOnlySpan<byte> data)
+    {
+        int outcome;
+        try
+        {
+            outcome = (int)_store.AddMemory(data, DuplicatePolicy.Keep);
+        }
+        catch (SiaaraException e)
+        {
+            throw Tk.Wrap(e);
+        }
+        return (TkAddOutcome)outcome;
+    }
+
+    /// <summary>The SOP Instance and Series Instance UIDs of an encoded instance (header only).</summary>
+    /// <param name="data">The bytes.</param>
+    /// <returns>The UIDs.</returns>
+    public static (string Sop, string Series) InstanceUids(ReadOnlySpan<byte> data)
+    {
+        try
+        {
+            using DicomFile f = DicomFile.Open(data, new DicomReadOptions { StopBeforePixelData = true, AllowRawDataset = true });
+            return (f.Dataset.GetString(DicomTags.SOPInstanceUID), f.Dataset.GetString(DicomTags.SeriesInstanceUID));
+        }
+        catch (SiaaraException e)
+        {
+            throw Tk.Wrap(e);
+        }
+    }
+
     /// <summary>Queries the index.</summary>
     /// <param name="filter">Filter.</param>
     /// <returns>Rows.</returns>

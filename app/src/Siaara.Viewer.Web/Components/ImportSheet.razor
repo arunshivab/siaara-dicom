@@ -9,7 +9,7 @@
         </label>
         <div class="picker">
             <div class="row">
-                @foreach (var r in FolderBrowser.Roots())
+                @foreach (var r in ViewerRuntime.ImportRoots())
                 {
                     <button class="chip" @onclick="() => Browse(r)">@r</button>
                 }
@@ -96,7 +96,7 @@
     private void Browse(string path)
     {
         _browse = path;
-        _folders = FolderBrowser.SubFolders(path);
+        _folders = ViewerRuntime.ImportSubFolders(path);
     }
 
     private void Start()
@@ -104,9 +104,13 @@
         _message = null;
         try
         {
-            _job = Rt.Import.Start(new ImportRequest(_path!.Trim(), _inPlace));
+            _job = Rt.StartImport(new ImportRequest(_path!.Trim(), _inPlace));
         }
         catch (InvalidOperationException e)
+        {
+            _message = e.Message;
+        }
+        catch (UnauthorizedAccessException e)
         {
             _message = e.Message;
         }

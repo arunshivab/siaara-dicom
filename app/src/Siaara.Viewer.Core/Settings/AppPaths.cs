@@ -30,20 +30,49 @@ public sealed class AppPaths
         return new AppPaths(Path.Combine(root, "siaara"));
     }
 
+    /// <summary>
+    /// The agent's machine data folder in service mode (B2): %ProgramData%\Siaara, /var/lib/siaara,
+    /// /Library/Application Support/Siaara; owner-only for the service account.
+    /// </summary>
+    /// <returns>The paths.</returns>
+    public static AppPaths ForMachine()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return new AppPaths(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Siaara"));
+        }
+        return new AppPaths(OperatingSystem.IsMacOS() ? "/Library/Application Support/Siaara" : "/var/lib/siaara");
+    }
+
     /// <summary>Base folder.</summary>
     public string BaseFolder { get; }
+
+    /// <summary>The settings file of versions before M3 Step 1 (plain JSON; read only by the import, B27).</summary>
+    public string LegacySettingsFile => Path.Combine(BaseFolder, "settings.json");
+
+    /// <summary>The audit trail of versions before M3 Step 1 (read only by the import, B29).</summary>
+    public string LegacyAuditFile => Path.Combine(BaseFolder, "audit", "audit.jsonl");
 
     /// <summary>Default store root.</summary>
     public string DefaultStoreRoot => Path.Combine(BaseFolder, "store");
 
-    /// <summary>settings.json.</summary>
-    public string SettingsFile => Path.Combine(BaseFolder, "settings.json");
+    /// <summary>The settings (network nodes included), encrypted (M3 Step 1, B20).</summary>
+    public string SettingsFile => Path.Combine(BaseFolder, "settings.enc");
+
+    /// <summary>Per-user data in the agent's data folder (B17): users/&lt;OS user&gt;/ (preferences, layouts).</summary>
+    public string UsersFolder => Path.Combine(BaseFolder, "users");
+
+    /// <summary>Folder of the key ring and the key file of the key-file provider (owner-only).</summary>
+    public string KeyFolder => Path.Combine(BaseFolder, "keys");
+
+    /// <summary>The install's key ring (wrapped keys only).</summary>
+    public string KeyRingFile => Path.Combine(KeyFolder, "keyring.json");
 
     /// <summary>Log folder.</summary>
     public string LogFolder => Path.Combine(BaseFolder, "logs");
 
-    /// <summary>Audit log file.</summary>
-    public string AuditFile => Path.Combine(BaseFolder, "audit", "audit.jsonl");
+    /// <summary>Audit log file (the current record file of the encrypted trail).</summary>
+    public string AuditFile => Path.Combine(BaseFolder, "audit", "audit.rec");
 
     /// <summary>Annotation folder.</summary>
     public string AnnotationFolder => Path.Combine(BaseFolder, "annotations");
@@ -70,6 +99,7 @@ public sealed class AppPaths
         Platform.OwnerOnly.CreateDirectory(AnnotationFolder);
         Platform.OwnerOnly.CreateDirectory(LaunchFolder);
         Platform.OwnerOnly.CreateDirectory(SecretsFolder);
+        Platform.OwnerOnly.CreateDirectory(KeyFolder);
     }
 
     /// <summary>
