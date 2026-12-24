@@ -124,7 +124,8 @@ C ABI version 1 (`SIAARA_ABI_VERSION`).
 
 Stated plainly, so that nobody finds them by surprise. Each carries the ID of the published list
 of known anomalies (`SIA-0.1-nnn`), which also has the hazard and the mitigation for each, and the
-open findings of the release (`SIA-0.1-001` to `004`) that are not repeated here.
+findings of the release (`SIA-0.1-001`, `002` and `004` open, `003` fixed and kept for the record)
+that are not repeated here.
 
 **Not included**
 - `SIA-0.1-060` **Video codecs and JPEG XL**: MPEG-2, MPEG-4 AVC / H.264, HEVC / H.265 and JPEG XL pixel data
@@ -149,7 +150,8 @@ open findings of the release (`SIA-0.1-001` to `004`) that are not repeated here
   list comes in 0.1.1.
 - `SIA-0.1-010` **The DICOMDIR writer does not write some newer record types** (for example PLAN,
   MEASUREMENT, SURFACE SCAN, TRACT, ANNOTATION, and the root-level HANGING PROTOCOL and PALETTE
-  records); instances of those SOP classes get an IMAGE record. Fixed in 0.1.1.
+  records); instances of those SOP classes get an IMAGE record (Waveform Presentation State a
+  WAVEFORM record, Implantation Plan SR an SR DOCUMENT record). Fixed in 0.1.1.
 - `SIA-0.1-011` **Built from DICOM 2026d.** Attributes and SOP classes new in 2026e are unknown to
   the dictionary: they are read as unknown and carried unchanged.
 - `SIA-0.1-022` **Three memory and reply limits of this release, to be fixed in 0.1.1:**
